@@ -13,6 +13,8 @@
 
 <p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License"></a></p>
 
+<p align="center">🎉 <strong>最新动态 · 2026 年 12 月</strong> &nbsp; EngiWorld 已被 <a href="https://openreview.net/forum?id=4kPwNYWJYm"><strong>ICLR 2027</strong></a> 录用！</p>
+
 <p align="center"><a href="assets/engiworld-overview.png"><img src="assets/engiworld-overview.png" alt="EngiWorld 工程软件任务示例与软件覆盖" width="100%"></a></p>
 
 <p align="center"><em>覆盖六类工程软件任务，按交付成果进行评测。点击查看大图。</em></p>

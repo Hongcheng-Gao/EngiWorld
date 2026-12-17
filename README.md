@@ -13,6 +13,8 @@
 
 <p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License"></a></p>
 
+<p align="center">🎉 <strong>News · Dec 2026</strong> &nbsp; EngiWorld has been accepted at <a href="https://openreview.net/forum?id=4kPwNYWJYm"><strong>ICLR 2027</strong></a>!</p>
+
 <p align="center"><a href="assets/engiworld-overview.png"><img src="assets/engiworld-overview.png" alt="EngiWorld task examples and engineering software coverage" width="100%"></a></p>
 
 <p align="center"><em>Six task types for engineering software use and artifact-based evaluation. Click to enlarge.</em></p>
