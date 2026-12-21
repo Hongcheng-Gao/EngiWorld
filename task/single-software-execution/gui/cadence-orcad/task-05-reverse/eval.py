@@ -6,6 +6,7 @@ import importlib.util
 import io
 import os
 import shutil
+import struct
 import sys
 import zlib
 from pathlib import Path
@@ -253,9 +254,264 @@ def _suppress_output():
             os.close(old_stdout_fd)
             os.close(old_stderr_fd)
 
+class CaptureStorage:
+    """Read directory-linked streams from an OLE compound file (MS-CFB)."""
+
+    END = 0xFFFFFFFE
+    FREE = 0xFFFFFFFF
+
+    def __init__(self, path):
+        self.data = path.read_bytes()
+        if self.data[:8] != bytes.fromhex("D0CF11E0A1B11AE1"):
+            raise ValueError("not a compound document")
+        version, order, shift, mini_shift = struct.unpack_from("<4H", self.data, 26)
+        if (version, shift) not in {(3, 9), (4, 12)} or (order, mini_shift) != (0xFFFE, 6):
+            raise ValueError("unsupported compound document")
+        self.sector_size = 1 << shift
+        fat_count, directory = struct.unpack_from("<2I", self.data, 44)
+        self.cutoff, mini_start, _, difat, difat_count = struct.unpack_from("<5I", self.data, 56)
+        fat_ids = list(struct.unpack_from("<109I", self.data, 76))
+        seen = set()
+        for _ in range(difat_count):
+            if difat in seen:
+                raise ValueError("cyclic DIFAT")
+            seen.add(difat)
+            ids = self._words(self._sector(difat))
+            fat_ids.extend(ids[:-1])
+            difat = ids[-1]
+        fat_ids = [idx for idx in fat_ids if idx != self.FREE]
+        if len(fat_ids) != fat_count:
+            raise ValueError("invalid FAT count")
+        self.fat = self._words(b"".join(self._sector(idx) for idx in fat_ids))
+        table = self._chain(directory, self.fat, self._sector)
+        entries = [table[n:n + 128] for n in range(0, len(table), 128)]
+        if entries[0][66] != 5:
+            raise ValueError("missing root storage")
+        def extent(entry):
+            start, size = struct.unpack_from("<IQ", entry, 116)
+            return start, size if version == 4 else size & 0xFFFFFFFF
+        root, size = extent(entries[0])
+        self.mini = self._chain(root, self.fat, self._sector)[:size]
+        self.minifat = self._words(self._chain(mini_start, self.fat, self._sector))
+        self.streams = {}
+        pending = [((), struct.unpack_from("<I", entries[0], 76)[0])]
+        used = set()
+        while pending:
+            parent, idx = pending.pop()
+            if idx == self.FREE:
+                continue
+            if idx in used or idx >= len(entries):
+                raise ValueError("invalid directory tree")
+            used.add(idx)
+            ent = entries[idx]
+            name_size = struct.unpack_from("<H", ent, 64)[0]
+            if not 2 <= name_size <= 64 or name_size % 2:
+                raise ValueError("invalid directory name")
+            name = ent[:name_size - 2].decode("utf-16le")
+            key = parent + (name,)
+            left, right, child = struct.unpack_from("<3I", ent, 68)
+            pending.extend([(parent, left), (parent, right)])
+            if ent[66] == 1:
+                pending.append((key, child))
+            elif ent[66] == 2:
+                self.streams[key] = extent(ent)
+
+    @staticmethod
+    def _words(data):
+        return struct.unpack("<%dI" % (len(data) // 4), data)
+
+    def _sector(self, index):
+        start = (index + 1) * self.sector_size
+        block = self.data[start:start + self.sector_size]
+        if len(block) != self.sector_size:
+            raise ValueError("truncated sector")
+        return block
+
+    def _chain(self, index, fat, read):
+        chunks = []
+        visited = set()
+        while index != self.END:
+            if index >= len(fat) or index in visited:
+                raise ValueError("invalid sector chain")
+            visited.add(index)
+            chunks.append(read(index))
+            index = fat[index]
+        return b"".join(chunks)
+
+    def read(self, *path):
+        index, size = self.streams[path]
+        if size < self.cutoff:
+            data = self._chain(index, self.minifat, lambda n: self.mini[64*n:64*n + 64])
+        else:
+            data = self._chain(index, self.fat, self._sector)
+        if len(data) < size:
+            raise ValueError("truncated stream")
+        return data[:size]
+
+
+class CaptureRecord:
+    """Cursor over Capture's v3 length-delimited strings and framed records."""
+
+    def __init__(self, data, start=0):
+        self.data = data
+        self.pos = start
+
+    def take(self, size):
+        end = self.pos + size
+        if end > len(self.data):
+            raise ValueError("truncated Capture record")
+        start, self.pos = self.pos, end
+        return self.data[start:end]
+
+    def uint(self, size):
+        return int.from_bytes(self.take(size), "little")
+
+    def string(self):
+        data = self.take(self.uint(2))
+        if self.uint(1) != 0:
+            raise ValueError("unterminated Capture string")
+        return data.decode("latin-1")
+
+    def record(self, kind, prefixes):
+        start = self.pos
+        end = None
+        for _ in range(prefixes):
+            if self.uint(1) != kind:
+                raise ValueError("unexpected Capture record")
+            length = self.uint(4)
+            if self.uint(4) != 0:
+                raise ValueError("invalid record padding")
+            stop = self.pos + length
+            if stop > (end if end is not None else len(self.data)):
+                raise ValueError("record outside parent")
+            if end is None:
+                end = stop
+        if self.uint(1) != kind:
+            raise ValueError("unexpected property owner")
+        count = int.from_bytes(self.take(2), "little", signed=True)
+        pairs = [(self.uint(4), self.uint(4)) for _ in range(max(0, count))]
+        if self.take(4) != bytes.fromhex("ff e4 5c 39"):
+            raise ValueError("invalid Capture record preamble")
+        self.take(self.uint(4))
+        if self.pos > end or end <= start:
+            raise ValueError("invalid Capture record length")
+        return end, pairs
+
+    def library_strings(self, signature):
+        if not self.take(32).rstrip(b" \0") == signature or self.uint(2) != 3:
+            raise ValueError("unsupported Capture library version")
+        self.take(14)
+        fonts = self.uint(2)
+        if fonts == 0:
+            raise ValueError("invalid font table")
+        self.take(60 * (fonts - 1))
+        self.take(2 * self.uint(2) + 8)
+        for _ in range(8):
+            self.string()
+        self.take(156)  # Capture page settings
+        return [self.string() for _ in range(self.uint(4))]
+
+
+def _page_values(data, strings):
+    page = CaptureRecord(data)
+    end, _ = page.record(10, 2)
+    if end != len(data):
+        raise ValueError("unsupported page structure")
+    name = page.string()
+    page.string()  # page size
+    page.take(156)  # page settings
+
+    def skip_record(expected):
+        kind = page.uint(1)
+        size = page.uint(4)
+        if kind not in expected or page.uint(4) != 0:
+            raise ValueError("unexpected page record")
+        page.take(size)
+
+    for _ in range(page.uint(2)):
+        skip_record({65})  # title block
+    for kind in (52, 53):  # scalar net groups, then buses with member IDs
+        for _ in range(page.uint(2)):
+            if page.uint(1) != kind:
+                raise ValueError("unexpected net group")
+            page.take(12)
+            page.string()
+            page.take(16)
+            if kind == 53:
+                page.take(4 * page.uint(2))
+    for _ in range(page.uint(2)):
+        page.string()  # net name and database ID
+        page.take(4)
+    for _ in range(page.uint(2)):
+        skip_record({20, 21})  # scalar and bus wires
+
+    parts = []
+    for _ in range(page.uint(2)):
+        kind = page.data[page.pos]
+        if kind == 12:
+            skip_record({12})  # hierarchy block
+            continue
+        end, pairs = page.record(13, 4)  # placed instance
+        page.take(8)
+        page.string()  # source package
+        page.take(20)  # database ID, bounding box, placement, orientation
+        for _ in range(page.uint(2)):
+            skip_record({39})  # displayed property
+        page.take(1)
+        ref = page.string()
+        value = strings[page.uint(4)]
+        explicit_values = [strings[v] for k, v in pairs if strings[k].casefold() == "value"]
+        if page.pos > end:
+            raise ValueError("truncated placed instance")
+        parts.append((ref, value, explicit_values))
+        page.pos = end
+    return name, parts
+
+
+def _read_placed_values(storage, required):
+    library = CaptureRecord(storage.read("Library"))
+    strings = library.library_strings(b"OrCAD Windows Design")
+    for _ in range(library.uint(2)):  # aliases
+        library.string()
+        library.string()
+    library.take(8)
+    root_name = library.string()
+    schematic = CaptureRecord(storage.read("Views", root_name, "Schematic"))
+    schematic.record(9, 1)
+    if schematic.string() != root_name:
+        raise ValueError("root schematic name mismatch")
+    schematic.take(4)
+    pages = [schematic.string() for _ in range(schematic.uint(2))]
+    found = set()
+    for name in pages:
+        actual_name, parts = _page_values(storage.read("Views", root_name, "Pages", name), strings)
+        if actual_name != name:
+            raise ValueError("page name mismatch")
+        for ref, value, overrides in parts:
+            if ref in required:
+                if any(v.strip() != required[ref] for v in [value, *overrides]):
+                    return False
+                found.add(ref)
+    return found == set(required)
+
+
 def _run() -> bool:
     if not check_no_gui_bypass(DESKTOP):
         return False
+
+    # Read the submitted file itself. Unsupported Capture dialects continue through
+    # the original native object-model evaluator below.
+    submitted = DESKTOP / "TUTOR2.DSN"
+    if not submitted.is_file():
+        # Windows task artifacts are case-insensitive, including archived submissions.
+        matches = [p for p in DESKTOP.iterdir() if p.is_file() and p.name.casefold() == submitted.name.casefold()]
+        if len(matches) != 1:
+            return False
+        submitted = matches[0]
+    try:
+        return _read_placed_values(CaptureStorage(submitted), {'R1': '10k', 'R2': '4.7k', 'C1': '100nF', 'C2': '10uF'})
+    except (ValueError, IndexError, KeyError, OSError, struct.error):
+        pass
 
     import uuid
 

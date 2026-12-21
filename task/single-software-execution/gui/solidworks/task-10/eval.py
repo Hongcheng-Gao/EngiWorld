@@ -138,7 +138,9 @@ def import_single_solid(path: Path):
     solids = cq.importers.importStep(str(path)).solids().vals()
     if len(solids) != 1 or any(not solid.isValid() for solid in solids):
         return None
-    return solids[0]
+    # Unify adjacent patches of the same surface before measuring whole holes or cylinders.
+    solid = solids[0].clean()
+    return solid if solid.isValid() else None
 
 
 def bbox_matches(solid) -> bool:

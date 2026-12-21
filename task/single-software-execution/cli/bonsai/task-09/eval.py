@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 from pathlib import Path
 import re, ifcopenshell, ifcopenshell.util.element
-DESKTOP=Path("/home/user/Desktop"); TASK="BONSAI-CLI-09"; QSPEC={'IfcSpace': {'Open Office': {'NetFloorArea': 20.0}, 'Meeting': {'NetFloorArea': 12.0}}, 'IfcWall': {'South Wall': {'NetSideArea': 18.0}, 'East Wall': {'NetSideArea': 18.0}, 'North Wall': {'NetSideArea': 18.0}, 'West Wall': {'NetSideArea': 18.0}, 'Meeting Partition': {'NetSideArea': 9.0}}, 'IfcSlab': {'Ground Slab': {'NetArea': 48.0}}}
+DESKTOP=Path("/home/user/Desktop"); TASK="BONSAI-CLI-09"; QSPEC={'IfcSpace': {'Open Office': {'NetFloorArea': (36.96, 36.96)}, 'Meeting': {'NetFloorArea': (15.12, 15.12)}}, 'IfcWall': {'South Wall': {'NetSideArea': (28.11, 30.0)}, 'East Wall': {'NetSideArea': (16.44, 18.0)}, 'North Wall': {'NetSideArea': (26.76, 30.0)}, 'West Wall': {'NetSideArea': (18.0, 18.0)}, 'Meeting Partition': {'NetSideArea': (15.015, 16.8)}}, 'IfcSlab': {'Ground Slab': {'NetArea': (60.0, 60.0)}}}
+# QSPEC areas (m2) are measured from the fixed init.ifc geometry (the task forbids geometry changes).
+# Each value is a (net, gross) band: net deducts the door/window openings, gross does not. Spaces and
+# the slab have no openings. North Wall net is 26.76 with both window openings summed, 26.98 when
+# their 0.22 m2 overlap is counted once. A value passes if it lies in the band widened by REL_TOL.
+REL_TOL=0.02
 def finish(ok): print("True" if ok else "False"); raise SystemExit(0)
 def norm(v): return re.sub(r"\s+"," ",str(v or "").strip()).lower()
 def eq(a,b): return norm(a)==norm(b)
-def approx(a,b,t=0.05):
-    try: return abs(float(a)-float(b))<=t
+def approx(a,band,t=0.05):
+    lo,hi=band
+    try: v=float(a)
     except Exception: return False
+    return lo-max(t,REL_TOL*lo)<=v<=hi+max(t,REL_TOL*hi)
 def psets(e, qtos=False):
     try: return ifcopenshell.util.element.get_psets(e, should_inherit=True, qtos_only=qtos)
     except Exception: return {}

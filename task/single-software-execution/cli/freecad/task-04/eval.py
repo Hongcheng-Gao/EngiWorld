@@ -32,6 +32,33 @@ def evaluate()->bool:
     for point in EMPTY_PROBES:
         if _contains(solids,point): return False
     return True
+
+def instruction_solid():
+    """Build the CSG specified by the task, independently of a submitted STEP."""
+    def box(dx, dy, dz, x=0, y=0, z=0):
+        return cq.Workplane('XY').box(dx, dy, dz, centered=(False, False, False)).translate((x, y, z))
+    solid = box(160, 108, 38)
+    solid = solid.cut(box(124, 76, 29, 18, 16, 9))
+    solid = solid.cut(box(30, 16, 14, 65, 0, 14))
+    solid = solid.cut(box(18, 30, 12, 142, 45, 14))
+    return solid.cut(box(4, 22, 10, 0, 34, 16)).val()
+
+
+def evaluate() -> bool:
+    path = Path(os.environ.get('FREECAD_EVAL_OUTPUT', str(DEFAULT_OUTPUT)))
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    solids = cq.importers.importStep(str(path)).solids().vals()
+    if len(solids) != 1 or not solids[0].isValid():
+        return False
+    actual, expected = solids[0], instruction_solid()
+    # STEP/OCC roundoff only; both missing material and extra material are tested.
+    tolerance = max(1e-3, expected.Volume() * 1e-7)
+    return (actual.cut(expected).Volume() <= tolerance
+            and expected.cut(actual).Volume() <= tolerance
+            and _close_list(_bbox(solids), GLOBAL_BBOX, 1e-4))
+
+
 if __name__=='__main__':
     try: ok=evaluate()
     except Exception: ok=False

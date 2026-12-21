@@ -43,7 +43,7 @@ def check_task(root: Path) -> bool:
         if not is_nonempty_file(root / rel):
             return False
     actual_parts = parse_csv_values(root / "summary.txt")
-    expected_vals = [0.0, 0.0, 0.0]
+    expected_vals = [0.00428296, 0.00297987, 0.0]
 
     if len(actual_parts) != len(expected_vals):
         return False

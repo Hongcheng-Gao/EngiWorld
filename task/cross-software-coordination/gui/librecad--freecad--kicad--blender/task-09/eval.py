@@ -165,7 +165,7 @@ def finish(value):
             (ROOT / name).write_text(json.dumps(score_payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     except Exception:
         pass
-    sys.stdout.write(result)
+    sys.stdout.write(json.dumps({'valid': valid, 'score': score_payload['score']}, sort_keys=True) + chr(10))
     sys.stdout.flush()
     raise SystemExit(0)
 
@@ -819,6 +819,45 @@ def bidirectional_cover(a,b,tol=.08):
     return covered(a,b) and covered(b,a)
 
 
+def same_surface_subdivision(first, second):
+    """Check that each fine triangle lies inside one coarse face and covers its share of the face."""
+    coarse, fine = sorted((first, second), key=len)
+    if len(coarse) == len(fine):
+        return False
+    fine_cross = np.cross(fine[:, 1] - fine[:, 0], fine[:, 2] - fine[:, 0])
+    areas = 0.5 * np.linalg.norm(fine_cross, axis=1)
+    centers = fine.mean(axis=1)
+    order = np.argsort(centers[:, 0])
+    sorted_x = centers[order, 0]
+    assigned = np.zeros(len(fine), dtype=bool)
+    tol = 2e-4
+    for face in coarse:
+        normal = np.cross(face[1] - face[0], face[2] - face[0])
+        twice_area = np.linalg.norm(normal)
+        if twice_area <= 1e-8:
+            return False
+        normal /= twice_area
+        low, high = face.min(axis=0) - tol, face.max(axis=0) + tol
+        left, right = np.searchsorted(sorted_x, [low[0], high[0]])
+        nearby = order[left:right]
+        nearby = nearby[~assigned[nearby] & np.all((centers[nearby] >= low) & (centers[nearby] <= high), axis=1)]
+        pieces = fine[nearby]
+        inside = np.all(np.abs((pieces - face[0]) @ normal) <= tol, axis=1)
+        inside &= (fine_cross[nearby] @ normal) > 0
+        for i in range(3):
+            edge = face[(i + 1) % 3] - face[i]
+            inward = np.cross(normal, edge)
+            inside &= np.all((pieces - face[i]) @ inward >= -tol * np.linalg.norm(edge), axis=1)
+        covered = nearby[inside]
+        if not len(covered) or not math.isclose(areas[covered].sum(), twice_area / 2, rel_tol=2e-4, abs_tol=2e-5):
+            return False
+        assigned[covered] = True
+    if not np.all(assigned):
+        return False
+    mesh = trimesh.Trimesh(vertices=fine.reshape(-1, 3), faces=np.arange(fine.size // 3).reshape(-1, 3), process=True)
+    return mesh.is_watertight and mesh.is_winding_consistent
+
+
 def check_glb():
     name = SPEC['glb']['file']
     if not required_file(name, 120):
@@ -872,8 +911,13 @@ def check_glb():
         expected=np.c_[rv[:,0],rv[:,2],-rv[:,1]]
     except Exception as exc: return fail('Cannot compare GLB with stage2 STL: '+str(exc))
     glb_centers=stlv[stlf].mean(1); source_tri=np.asarray(reference.triangles,float); expected_tri=source_tri[:,:,[0,2,1]]; expected_tri[:,:,2]*=-1; expected_centers=expected_tri.mean(1); expected_areas=np.linalg.norm(np.cross(expected_tri[:,1]-expected_tri[:,0],expected_tri[:,2]-expected_tri[:,0]),axis=1)/2
-    if (len(stlf)<SPEC['stl']['min_triangles'] or not bidirectional_cover(np.unique(np.round(stlv,5),axis=0),np.unique(np.round(expected,5),axis=0),.12) or
-            not bidirectional_cover(glb_centers,expected_centers,.2) or abs(float(stla.sum())-float(expected_areas.sum()))>2):
+    if len(stlf) < SPEC['stl']['min_triangles'] or abs(float(stla.sum()) - float(expected_areas.sum())) > 2:
+        return fail('GLB STL triangle count or surface area is inconsistent with stage2')
+    same_sampling = (
+        bidirectional_cover(np.unique(np.round(stlv, 5), axis=0), np.unique(np.round(expected, 5), axis=0), .12)
+        and bidirectional_cover(glb_centers, expected_centers, .2)
+    )
+    if not same_sampling and not same_surface_subdivision(expected_tri, stlv[stlf]):
         return fail('GLB STL mesh does not bidirectionally preserve the stage2 STL geometry')
     if not stlm or any(not isinstance(i,int) or i < 0 or i >= len(materials) for i in stlm):
         return fail('Imported STL has no valid bound material')

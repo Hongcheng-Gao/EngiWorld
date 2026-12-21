@@ -43,7 +43,8 @@ def check_task(root: Path) -> bool:
         if not is_nonempty_file(root / rel):
             return False
     actual_parts = parse_csv_values(root / "summary.txt")
-    expected_vals = [0.00666913, -2.75724e-05]
+    # Values from CalculiX 2.21 solving ground_truth's own deck (C3D8R, as in the base template) on the task image, 2026-12-20.
+    expected_vals = [0.00666913, -0.000232819]
 
     if len(actual_parts) != len(expected_vals):
         return False

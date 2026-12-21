@@ -57,12 +57,14 @@ def write_detail(root, passed):
         pass
 
 
-def has_solver_artifact(root):
-    solver_suffixes = {'.cae', '.odb', '.db', '.rst', '.rth', '.wbpj'}
+def has_single_solver_format(root):
     try:
-        return any(p.is_file() and p.suffix.lower() in solver_suffixes and is_nonempty(p) for p in root.iterdir())
-    except Exception:
+        suffixes = {path.suffix.lower() for path in root.iterdir() if path.is_file()}
+    except OSError:
         return False
+    abaqus = bool(suffixes & {'.cae', '.odb'})
+    ansys = bool(suffixes & {'.db', '.wbpj', '.rst', '.rth'})
+    return abaqus != ansys and '.dwg' not in suffixes
 
 
 def check_cli_metrics_json(root):
@@ -612,37 +614,31 @@ def _part_element_types(part):
         pass
     return out
 
-def _material_ok(model, domain):
-    materials = _repo_values(model.materials)
-    if not materials:
-        log('strict check: no material')
+def _material_ok(model, part):
+    # Each active section must use the specified material. Ignore unused
+    # materials in the CAE library and the order in which they were created.
+    assignments = [a for a in part.sectionAssignments if not getattr(a, 'suppressed', False)]
+    if not assignments:
         return False
-    material = materials[0]
-    if domain == 'cantilever_modal_b_gui':
-        steel_key = find_key(model.materials, 'Steel')
-        if steel_key is None:
-            log('strict check: material Steel is missing')
+    for assignment in assignments:
+        section_key = find_key(model.sections, assignment.sectionName)
+        if section_key is None:
             return False
-        material = model.materials[steel_key]
-    elastic = _material_numbers(material, 'elastic')
-    if domain not in ('transient_heat_block_gui', 'transient_thermal_conduction_gui', 'steady_state_thermal_block_gui'):
-        expected = {
-            'constrained_thermal_stress_b_gui': (70000.0, 0.33),
-        }.get(domain, (210000.0, 0.3))
-        if len(elastic) < 2 or not _near(elastic[0], expected[0], 0.01) or not _near(elastic[1], expected[1], 0.02):
-            log('strict check: elastic constants mismatch %s expected=%s' % (elastic, expected))
+        material_name = getattr(model.sections[section_key], 'material', '')
+        material_key = find_key(model.materials, material_name)
+        if material_key is None:
             return False
-    if domain in ('cantilever_modal_a_gui', 'cantilever_modal_b_gui', 'fixed_fixed_beam_modal_gui'):
-        density = _material_numbers(material, 'density')
-        target = {'cantilever_modal_a_gui': 7.8e-9, 'cantilever_modal_b_gui': 7.95e-9}.get(domain, 7.85e-9)
-        if not density or not _near(density[0], target, 0.03, 1.0e-12):
-            log('strict check: density mismatch %s target=%s' % (density, target))
+        if ci(material_name) != 'STEEL':
             return False
-    if domain in ('transient_heat_block_gui', 'transient_thermal_conduction_gui', 'steady_state_thermal_block_gui'):
-        conductivity = _material_numbers(material, 'conductivity')
-        target = {'transient_heat_block_gui': 0.045}.get(domain, 0.05)
-        if not conductivity or not _near(conductivity[0], target, 0.03):
-            log('strict check: conductivity mismatch %s target=%s' % (conductivity, target))
+        material = model.materials[material_key]
+        elastic = getattr(getattr(material, 'elastic', None), 'table', ())
+        if not elastic or any(len(row) < 2 or not _near(row[0], 210000.0, 1e-4)
+                              or not _near(row[1], 0.3, 1e-4) for row in elastic):
+            log('strict check: assigned elastic constants mismatch for %s' % material_name)
+            return False
+        density = getattr(getattr(material, 'density', None), 'table', ())
+        if not density or any(not row or not _near(row[0], 7.95e-9, 1e-4, 1e-15) for row in density):
+            log('strict check: assigned density mismatch for %s' % material_name)
             return False
     return True
 
@@ -677,7 +673,7 @@ def _task_load_at_single_node(model, component, magnitude, target):
 
 def check_abaqus_task_specific(model, part):
     domain = SPEC.get('domain', '')
-    if not _material_ok(model, domain):
+    if not _material_ok(model, part):
         return False
     steps = _step_objects(model)
     types = _part_element_types(part)
@@ -1163,23 +1159,6 @@ def _safe_run(mapdl, command):
         return ''
 
 
-def _mplist_value(text, label):
-    lines = str(text).splitlines()
-    wanted = str(label).upper()
-    number_pattern = r'[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?'
-    for index, line in enumerate(lines):
-        tokens = line.upper().split()
-        if not tokens or tokens[0] != 'TEMP' or wanted not in tokens[1:]:
-            continue
-        for following in lines[index + 1:index + 4]:
-            numbers = re.findall(number_pattern, following)
-            if numbers:
-                try:
-                    return float(numbers[-1])
-                except Exception:
-                    pass
-    return None
-
 
 def check_geometry_values(bb):
     if not bb:
@@ -1227,29 +1206,39 @@ def check_ansys_geometry(mapdl):
         return False
 
 
-def check_ansys_materials(mapdl):
-    text = _safe_run(mapdl, 'MPLIST,ALL')
-    if TASK_SPEC.get('domain') == 'cantilever_modal_b_gui':
-        elastic = _mplist_value(text, 'EX')
-        poisson = _mplist_value(text, 'PRXY')
-        density = _mplist_value(text, 'DENS')
-        if elastic is None or not _close(elastic, 210000.0, 0.01):
-            log('strict material check: ANSYS Young modulus mismatch %s' % elastic)
-            return False
-        if poisson is None or not _close(poisson, 0.3, 0.02):
-            log('strict material check: ANSYS Poisson ratio mismatch %s' % poisson)
-            return False
-        if density is None or not _close(density, 7.95e-9, 0.03, 1.0e-12):
-            log('strict material check: ANSYS density mismatch %s' % density)
-            return False
-        return True
-    if text.strip() and 'NO MATERIAL' not in text.upper() and 'ERROR' not in text.upper():
-        return True
-    try:
-        count = _try_get(mapdl, 'MAT', 0, 'COUNT')
-        return count is not None and count >= 1
-    except Exception:
+def check_beam_materials(mesh, read_property, require_values):
+    required = {'EX': 210000.0, 'PRXY': 0.3, 'DENS': 7.95e-9}
+    assigned = {int(mat) for mat, etype in zip(mesh.material_type, mesh.etype)
+                if int(etype) in (185, 186, 187)}
+    if not assigned:
         return False
+    for material_id in assigned:
+        for label, expected in required.items():
+            value = read_property(material_id, label)
+            if label == 'PRXY' and (value is None or
+                                    (not getattr(value, 'ndim', 0) and float(value) == 0.0)):
+                value = read_property(material_id, 'NUXY')
+            if value is None:
+                if require_values:
+                    log('material %s is missing %s' % (material_id, label))
+                    return False
+                continue
+            # The binary reader returns [temperature, value] rows for a table.
+            values = value[1] if getattr(value, 'ndim', 0) == 2 else (value,)
+            if not len(values) or not all(_close(v, expected, rel=1e-4, absolute=1e-15)
+                                          for v in values):
+                log('material %s %s: observed %s, expected %s' %
+                    (material_id, label, value, expected))
+                return False
+    return True
+
+
+def check_ansys_materials(mapdl):
+    mapdl.allsel()
+    return check_beam_materials(
+        mapdl.mesh, lambda material_id, label: _try_get(mapdl, label, material_id, 'TEMP', 0),
+        require_values=True,
+    )
 
 
 def check_ansys_boundary_loads(mapdl):
@@ -1432,6 +1421,16 @@ def _modal_b_fixed_end_ok(nodes, bcs):
         covered[code].add(key(xyz))
     return bool(expected) and all(expected.issubset(covered[code]) for code in (1, 2, 3))
 
+def solid_corner_coordinates(mesh, coordinates):
+    # Global seed size describes structural elements, not their midside nodes.
+    corner_ids = set()
+    for record, element_type in zip(mesh.elem, mesh.etype):
+        if int(element_type) in (185, 186, 187):
+            corner_count = 4 if int(element_type) == 187 else 8
+            corner_ids.update(int(n) for n in record[10:10 + corner_count] if n)
+    return coordinates[[int(n) in corner_ids for n in mesh.nnum]]
+
+
 def check_ansys_result_binary(result_path):
     try:
         import numpy as np
@@ -1440,6 +1439,13 @@ def check_ansys_result_binary(result_path):
     except Exception as exc:
         log('strict binary result reader failed: %s' % exc)
         return False
+    # Material tables are optional in the RST. Compare any stored values with
+    # the physical task in addition to querying the assigned material in the DB.
+    if result._geometry_header.get('ptrMAT'):
+        tables = result.materials
+        if not check_beam_materials(result.mesh, lambda mid, prop: tables.get(mid, {}).get(prop),
+                                    require_values=False):
+            return False
     domain = TASK_SPEC.get('domain', '')
     nodes = np.asarray(result.mesh.nodes, dtype=float)
     if nodes.size == 0 or int(result.nsets) < 1:
@@ -1469,6 +1475,9 @@ def check_ansys_result_binary(result_path):
         'coupled_thermal_structural_bar_gui': 185, 'column_eigen_buckling_gui': 188,
         'steady_state_thermal_block_gui': 70,
     }.get(domain)
+    if domain == 'cantilever_modal_b_gui' and element_types.isdisjoint((185, 186, 187)):
+        log('strict binary check: structural solid elements are missing')
+        return False
     if required_type is not None and required_type not in element_types:
         log('strict binary check: element type mismatch %s expected %s' % (sorted(element_types), required_type))
         return False
@@ -1518,7 +1527,7 @@ def check_ansys_result_binary(result_path):
         if not _modal_b_fixed_end_ok(nodes, bcs):
             log('strict binary check: X=0 end face is not fully fixed in U1/U2/U3')
             return False
-        if not _modal_b_mesh_ok(nodes):
+        if not _modal_b_mesh_ok(solid_corner_coordinates(result.mesh, nodes)):
             log('strict binary check: mesh does not reflect the 10 mm global size')
             return False
     elif domain == 'thin_plate_buckling_b_gui_only':
@@ -1645,8 +1654,8 @@ def evaluate():
     if not root.is_dir():
         log('result directory missing')
         return False, desktop
-    if not has_solver_artifact(root):
-        log('no solver result artifact found')
+    if not has_single_solver_format(root):
+        log('submit native artifacts from only the selected analysis tool')
         return False, desktop
     if not check_cli_metrics_json(root):
         return False, desktop

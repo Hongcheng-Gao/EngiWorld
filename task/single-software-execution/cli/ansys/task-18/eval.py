@@ -1,3 +1,5 @@
+import math
+import re
 from pathlib import Path
 import subprocess
 
@@ -57,8 +59,17 @@ def extract_predictions(mapdl) -> dict:
 
     center = node_at(mapdl, x=50.0, y=50.0, z=0.0)
     center_uz = float(mapdl.get_value("NODE", center, "U", "Z"))
+    allsel(mapdl)
+    mapdl.nsel("S", "LOC", "X", -1e-3, 1e-3)
+    mapdl.nsel("A", "LOC", "X", 100.0 - 1e-3, 100.0 + 1e-3)
+    mapdl.nsel("A", "LOC", "Y", -1e-3, 1e-3)
+    mapdl.nsel("A", "LOC", "Y", 100.0 - 1e-3, 100.0 + 1e-3)
+    edge_reaction = math.fsum(float(mapdl.get_value("NODE", int(node), "RF", "FZ"))
+                              for node in mapdl.mesh.nnum)
+    allsel(mapdl)
     return {
         "center_uz_mm": center_uz,
+        "edge_reaction_fz_n": edge_reaction,
         "min_z_mm": sort_min(mapdl, "U", "Z"),
         "max_von_mises_mpa": sort_max(mapdl, "S", "EQV"),
     }
@@ -139,8 +150,84 @@ def _check_bounds_from_instruction(mapdl, task_name: str) -> bool:
     return True
 
 
+def _material_properties_match(mapdl):
+    # Inspect the materials assigned to the modeled body, excluding support,
+    # contact and other auxiliary elements with their own material IDs.
+    mapdl.allsel()
+    mesh = mapdl.mesh
+    body_types = {43, 63, 93, 181, 281}
+    # Workbench can choose other formulations in the same physical family.
+    if any(int(kind) not in body_types for kind in mesh.etype):
+        listing = str(mapdl.etlist()).lower()
+        body_types.update(int(n) for n in re.findall(r"\b(?:shell)(\d+)\b", listing))
+    material_ids = set()
+    shell_sections = set(zip(mesh.etype, mesh.material_type, mesh.section))
+    for kind, element_material, section in shell_sections:
+        if int(kind) not in body_types:
+            continue
+        if int(kind) in {181, 281} and int(section) > 0:
+            layers = int(mapdl.get_value("SHEL", int(section), "PROP", "NLAY"))
+            for layer in range(1, layers + 1):
+                layer_material = int(mapdl.get_value("SHEL", int(section), "LAYD", layer, "MAT"))
+                material_ids.add(layer_material or int(element_material))
+            if layers:
+                continue
+        material_ids.add(int(element_material))
+    if not material_ids:
+        return False
+    # Numerical tolerance covers input/storage precision in the stated units.
+    unit_system = int(mapdl.get_value("ACTIVE", 0, "UNITS"))
+    # Pa per native stress unit for SI, CGS, ft-lbf, in-lbf, MKS, MPA and micro-MKS.
+    stress_units = {1: 1.0, 2: 0.1, 3: 47.88025898033584, 4: 6894.757293168,
+                    5: 1.0, 6: 1e6, 7: 1e6}
+    # The geometry check uses mm and the support reaction check uses N.
+    # Their verified scales fix the stress unit for an otherwise unlabeled model.
+    modulus = 210e9 / stress_units.get(unit_system, 1e6)
+    requirements = (
+        (("EX",), (modulus,)),
+        (("PRXY", "NUXY"), (0.3,)),
+    )
+    for material_id in material_ids:
+        for labels, targets in requirements:
+            actual = None
+            for label in labels:
+                try:
+                    value = float(mapdl.get_value(label, material_id, "TEMP", 20))
+                except (RuntimeError, ValueError, TypeError):
+                    continue
+                if value != 0:
+                    actual = value
+                    break
+            # MAPDL also supports an isotropic elastic table instead of MP data.
+            if actual is None and labels[0] in {"EX", "PRXY"}:
+                index = 1 if labels[0] == "EX" else 2
+                try:
+                    actual = float(mapdl.get_value(
+                        "ELASTIC", material_id, "TEMP", 20, "CONST", index, "ISOT"
+                    ))
+                except (RuntimeError, ValueError, TypeError):
+                    return False
+            if actual is None or not any(math.isclose(actual, target, rel_tol=1e-4) for target in targets):
+                return False
+    return True
+
+
+def solution_matches_instruction(pred: dict) -> bool:
+    if not all(math.isfinite(float(value)) for value in pred.values()):
+        return False
+    # The four supports balance pressure times the full plate area.
+    return math.isclose(pred["edge_reaction_fz_n"], 0.1 * 100.0**2, rel_tol=0.01)
+
+
 def passes_process_checks(mapdl, pred: dict, task_name: str) -> bool:
+    if not solution_matches_instruction(pred):
+        return False
     mapdl.resume(DB_FILE.stem, "db")
+    mapdl.finish()
+    mapdl.prep7()
+    if not _material_properties_match(mapdl):
+        return False
+    mapdl.finish()
     if not _check_bounds_from_instruction(mapdl, task_name):
         return False
 
@@ -176,11 +263,46 @@ def passes_process_checks(mapdl, pred: dict, task_name: str) -> bool:
 
     return True
 
+def result_material_conflicts(path: Path) -> bool:
+    """Prove a saved material contradicts the task when scalar MP records suffice.
+
+    A missing reader, a table-based material, or an older record format leaves
+    the decision to the original MAPDL model and solution checks.
+    """
+    try:
+        from ansys.mapdl.reader import read_binary
+
+        result = read_binary(str(path))
+        # For undeclared Workbench units, use the measured length and the
+        # force balance to establish mm and N before comparing the modulus.
+        if result._resultheader.get("units") != "User Defined":
+            return False
+        x = result.mesh.nodes[:, 0]
+        if not math.isclose(float(x.max() - x.min()), 100.0, rel_tol=0.002):
+            return False
+        reactions, _, dofs = result.nodal_reaction_forces(result.nsets - 1)
+        if not math.isclose(float(sum(reactions[dofs == 3])), 1000.0, rel_tol=0.01):
+            return False
+        values = [row.get("EX") for row in result.materials.values()]
+        if not values or any(not isinstance(v, (float, int)) for v in values):
+            return False
+        targets = (210000.0,)
+        # Ignore unused materials: reject here only if no material definition
+        # in the result can supply the required scalar property.
+        return all(not any(math.isclose(v, target, rel_tol=1e-4) for target in targets)
+                   for v in values)
+    except Exception:
+        return False
+
+
 def evaluate() -> bool:
-    _kill_ansys_related()
     if any(not is_nonempty_file(p) for p in REQUIRED_FILES):
         return False
 
+    if result_material_conflicts(RESULT_FILE):
+        return False
+
+    _kill_ansys_related()
     mapdl = None
     ok = False
     try:

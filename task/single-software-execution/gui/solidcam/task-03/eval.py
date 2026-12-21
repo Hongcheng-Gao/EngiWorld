@@ -311,7 +311,14 @@ def section_has_safe_motion(program: Program, section: int, visits: list[tuple[f
         for _x, _y, _depth, record in visits
     )
     start, end = section_line_bounds(program, section)
-    tail = "\n".join(program.code_lines[max(start, last_line + 1):end])
+    # NC addresses may be adjacent (e.g. N25G80Z25). Read the same words as
+    # the motion parser and keep the G28 and its Z address on the same block.
+    tail_words = [WORD_RE.findall(line) for line in program.code_lines[max(start, last_line + 1):end]]
+    returns_home_z = any(
+        any(letter == "G" and float(value) == 28 for letter, value in block)
+        and any(letter == "Z" for letter, _ in block)
+        for block in tail_words
+    )
     safe_after = (
         any(
             record.line > last_line
@@ -320,10 +327,10 @@ def section_has_safe_motion(program: Program, section: int, visits: list[tuple[f
             and record.end["z"] >= MIN_SAFE_Z_MM
             for record in records
         )
-        or bool(re.search(r"\bG0*28\b[^\n]*\bZ", tail))
+        or returns_home_z
     )
     cycle_cancelled = not any(item[3].motion in {73, 81, 82, 83} for item in visits) or bool(
-        re.search(r"\bG0*80\b", tail)
+        any(letter == "G" and float(value) == 80 for block in tail_words for letter, value in block)
     )
     return safe_before and cycle_safe and safe_after and cycle_cancelled
 

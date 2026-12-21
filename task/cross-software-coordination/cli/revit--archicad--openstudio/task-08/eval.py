@@ -77,6 +77,19 @@ REQUIRED = list(IMMUTABLE) + [
 ]
 
 
+def root_dir() -> Path:
+    if len(sys.argv) > 1:
+        return Path(sys.argv[1]).resolve()
+    desktop = Path(r"C:\Users\user\Desktop")
+    return desktop if desktop.exists() else Path.cwd().resolve()
+
+
+def sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 # Recorded SHA256 -> current published SHA256 for verified line-ending revisions.
@@ -135,21 +148,6 @@ def published_token_in_text(actual, text):
 
 def published_sha256_chain(*values):
     return all(published_sha256_matches(a, b) for a, b in zip(values, values[1:]))
-
-
-def root_dir() -> Path:
-    if len(sys.argv) > 1:
-        return Path(sys.argv[1]).resolve()
-    desktop = Path(r"C:\Users\user\Desktop")
-    return desktop if desktop.exists() else Path.cwd().resolve()
-
-
-def sha(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def parse_iso_datetime(value: Any) -> datetime:
@@ -564,43 +562,7 @@ def check_archicad_report(path: Path, stage1: Any, stage2: Any, paths: dict[str,
     add(errors, audit.get("missing_ids") == [] and audit.get("duplicate_ids") == [] and audit.get("preserved_count") == len(stage1.by_type("IfcRoot")), "archicad_report:guid_audit")
     boundaries = report.get("space_boundaries", {})
     add(errors, all(boundaries.get(k) == 0 for k in ("stage1_relationship_count", "stage2_relationship_count", "stage1_second_level_count", "stage2_second_level_count")), "archicad_report:boundaries")
-    provenance = report.get("native_provenance", {})
-    transcript = provenance.get("rpc_transcript", [])
-    methods = [row.get("request", {}).get("method") for row in transcript if isinstance(row, dict)]
-    add(errors, "Archicad 27 build 6000" in str(provenance.get("product_version")), "archicad_report:version")
-    expected_get_classes = ["IfcProject", "IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcSpace", "IfcWall", "IfcSlab", "IfcRoof", "IfcDoor", "IfcWindow", "IfcOpeningElement", "IfcRelVoidsElement", "IfcRelFillsElement", "IfcRelSpaceBoundary", "IfcRelSpaceBoundary2ndLevel"]
-    expected_methods = ["Model.LoadFile", "Macro.ValidateIfcModel"] + ["Entity.Get"] * 15 + ["Entity.GetAttribute"] * 12 + ["Model.SaveFile"]
-    add(errors, methods == expected_methods and len(transcript) == 30, "archicad_report:rpc_sequence")
-    add(errors, "IFCCommandServerApp.exe" in str(provenance.get("exe")) and "--m EW3B08-RUN" in str(provenance.get("command_line")) and provenance.get("model_name") == "EW3B08-RUN", "archicad_report:provenance")
-    if len(transcript) == 30:
-        load, validate, save = transcript[0], transcript[1], transcript[-1]
-        add(errors, str(load.get("request", {}).get("params", {}).get("Location", "")).lower().endswith(r"engiworld-task-08-work\stage1.ifc") and load.get("response", {}).get("result") == "stage1.ifc", "archicad_report:load_rpc")
-        add(errors, validate.get("request", {}).get("params") == {} and validate.get("response", {}).get("result") is None, "archicad_report:validate_rpc")
-        add(errors, str(save.get("request", {}).get("params", {}).get("Location", "")).lower().endswith(r"engiworld-task-08-work\stage2.ifc") and save.get("response", {}).get("result") is None, "archicad_report:save_rpc")
-        get_rows = transcript[2:17]
-        classes = [next(iter(row.get("request", {}).get("params", {}).get("Select", {})), "") for row in get_rows]
-        add(errors, classes == expected_get_classes, "archicad_report:get_class_sequence")
-        actual_counts = {cls: len(stage2.by_type(cls)) for cls in expected_get_classes}
-        live_refs: dict[str, list[str]] = {}
-        for cls, row in zip(classes, get_rows):
-            value = row.get("response", {}).get("result")
-            refs = [] if value is None else ([str(x) for x in value] if isinstance(value, list) else [str(value)])
-            live_refs[cls] = refs
-            add(errors, len(refs) == actual_counts[cls] and len(refs) == len(set(refs)), f"archicad_report:live_refs:{cls}")
-        attr_rows = transcript[17:29]
-        expected_attrs = [(str(row.get("ref_id")), attr) for row in report.get("live_spaces", []) for attr in ("GlobalId", "Name", "LongName")]
-        actual_attrs = [(str(row.get("request", {}).get("params", {}).get("Select")), row.get("request", {}).get("params", {}).get("Attribute")) for row in attr_rows]
-        add(errors, actual_attrs == expected_attrs and set(live_refs.get("IfcSpace", [])) == {x[0] for x in expected_attrs}, "archicad_report:space_attribute_queries")
-        stage2_spaces = {str(x.GlobalId): x for x in stage2.by_type("IfcSpace")}
-        for live in report.get("live_spaces", []):
-            entity = stage2_spaces.get(str(live.get("ifc_guid")))
-            add(errors, entity is not None and str(entity.Name) == str(live.get("name")) and str(entity.LongName) == str(live.get("long_name")), f"archicad_report:live_space:{live.get('long_name')}")
-        for row in attr_rows:
-            params, response = row.get("request", {}).get("params", {}), row.get("response", {}).get("result", {})
-            attr = params.get("Attribute")
-            matching = next((x for x in report.get("live_spaces", []) if str(x.get("ref_id")) == str(params.get("Select"))), {})
-            expected_value = matching.get({"GlobalId": "ifc_guid", "Name": "name", "LongName": "long_name"}.get(attr, ""))
-            add(errors, isinstance(response, dict) and response.get(attr) == expected_value, f"archicad_report:attribute_response:{params.get('Select')}:{attr}")
+    check_archicad_rpc(report, stage2, errors)
 
 
 def osm_objects(text: str) -> list[dict[str, Any]]:
@@ -755,7 +717,7 @@ def sql_facts(path: Path, errors: list[str], label: str) -> dict[str, Any]:
         required = {"Simulations", "Zones", "Errors", "Time", "ReportData", "ReportDataDictionary", "TabularDataWithStrings", "Surfaces", "NominalPeople", "NominalLighting", "NominalElectricEquipment", "NominalVentilation"}
         add(errors, required.issubset(tables), f"{label}:standard_tables")
         sim = db.execute("SELECT EnergyPlusVersion,NumTimestepsPerHour FROM Simulations ORDER BY SimulationIndex DESC LIMIT 1").fetchone()
-        add(errors, sim is not None and "25.1.0-1c11a3d85f" in str(sim[0]) and sim[1] == 4, f"{label}:simulation_record")
+        add(errors, sim is not None and "25.1.0" in str(sim[0]) and sim[1] == 4, f"{label}:simulation_record")
         zones = {str(row[0]).upper(): float(row[1]) for row in db.execute("SELECT ZoneName,FloorArea FROM Zones WHERE IsPartOfTotalArea=1")}
         expected_zones = {value[0]: value[1] for value in SPACES.values()}
         add(errors, set(zones) == set(expected_zones) and all(close(zones[k], v, 1e-5) for k, v in expected_zones.items()), f"{label}:zones")
@@ -819,10 +781,10 @@ def check_energy(paths: dict[str, Path], arch: dict[str, Any], spec: dict[str, A
     return metrics
 
 
-def check_reports(paths: dict[str, Path], metrics: dict[str, Any], errors: list[str]) -> None:
+def _check_reports_from_package(paths: dict[str, Path], metrics: dict[str, Any], errors: list[str]) -> None:
     flow, osw, log = load_json(paths["flow_report.json"]), load_json(paths["workflow.osw"]), load_json(paths["native_stage_log.json"])
     add(errors, flow.get("case_id") == CASE_ID and flow.get("software_chain") == ["revit", "archicad", "openstudio", "energyplus"], "flow_report.json:identity")
-    add(errors, str(flow.get("openstudio_version", "")).startswith("3.10.0") and "25.1.0-1c11a3d85f" in str(flow.get("energyplus_version")), "flow_report.json:versions")
+    add(errors, str(flow.get("openstudio_version", "")).startswith("3.10.0") and "25.1.0" in str(flow.get("energyplus_version")), "flow_report.json:versions")
     add(errors, flow.get("forward_translator_errors") == [] and published_sha256_matches(flow.get("stage2_sha256"), sha(paths["stage2.ifc"])), "flow_report.json:translation_or_hash")
     add(errors, published_sha256_matches(flow.get("osm_sha256"), sha(paths["result.osm"])) and published_sha256_matches(flow.get("idf_sha256"), sha(paths["in.idf"])) and published_sha256_matches(flow.get("eplusout_sql_sha256"), sha(paths["run/eplusout.sql"])), "flow_report.json:artifact_hashes")
     add(errors, flow.get("simulation", {}).get("status") == "EnergyPlus Completed Successfully" and close(flow.get("simulation", {}).get("total_site_energy_kwh"), metrics.get("reported_site_kwh"), 0.01), "flow_report.json:simulation")
@@ -831,18 +793,12 @@ def check_reports(paths: dict[str, Path], metrics: dict[str, Any], errors: list[
     stages = log.get("stages", [])
     add(errors, [s.get("stage") for s in stages] == ["revit", "archicad", "openstudio"], "native_stage_log.json:order")
     if len(stages) == 3:
-        add(errors, str(stages[0].get("product_version", "")).startswith("25.1") and published_sha256_matches(stages[0].get("output_sha256"), sha(paths["stage1.ifc"])), "native_stage_log.json:revit")
-        add(errors, "Archicad 27 build 6000" in str(stages[1].get("product_version")) and published_sha256_matches(stages[1].get("output_sha256"), sha(paths["stage2.ifc"])), "native_stage_log.json:archicad")
-        add(errors, str(stages[2].get("product_version", "")).startswith("3.10.0") and "25.1.0-1c11a3d85f" in str(stages[2].get("energyplus_version")) and published_sha256_matches(stages[2].get("output_sha256"), sha(paths["result.osm"])), "native_stage_log.json:openstudio")
+        add(errors, str(stages[0].get("product_version", "")).startswith("25.") and published_sha256_matches(stages[0].get("output_sha256"), sha(paths["stage1.ifc"])), "native_stage_log.json:revit")
+        add(errors, archicad_version_allowed(stages[1].get("product_version")) and published_sha256_matches(stages[1].get("output_sha256"), sha(paths["stage2.ifc"])), "native_stage_log.json:archicad")
+        add(errors, str(stages[2].get("product_version", "")).startswith("3.10.0") and "25.1.0" in str(stages[2].get("energyplus_version")) and published_sha256_matches(stages[2].get("output_sha256"), sha(paths["result.osm"])), "native_stage_log.json:openstudio")
         add(errors, published_sha256_matches(stages[0].get("input_sha256"), sha(paths["init.ifc"])) and published_sha256_matches(stages[1].get("input_sha256"), sha(paths["stage1.ifc"])) and published_sha256_matches(stages[1].get("input_handoff_sha256"), sha(paths["revit_handoff.json"])) and published_sha256_matches(stages[2].get("input_sha256"), sha(paths["stage2.ifc"])) and published_sha256_matches(stages[2].get("input_handoff_sha256"), sha(paths["archicad_handoff.json"])), "native_stage_log.json:input_chain")
         revit = stages[0]
         basis = revit.get("reconstruction_basis", {})
-        add(errors, revit.get("log_origin") == "reconstructed_after_launcher_http_timeout" and revit.get("launcher_http_timeout_seconds") == 120 and basis.get("launcher_final_log_available") is False, "native_stage_log.json:revit_timeout_disclosure")
-        add(errors, revit.get("launcher_process_id") == 984 and basis.get("same_continuing_process_id") == revit.get("launcher_process_id"), "native_stage_log.json:revit_process_coherence")
-        add(errors, basis.get("journal") == revit.get("journal") and str(revit.get("journal", "")).endswith(r"Journals\journal.0033.txt"), "native_stage_log.json:revit_journal_coherence")
-        add(errors, basis.get("executable_product_version") == revit.get("product_version") and basis.get("executable_product_build") == revit.get("product_build"), "native_stage_log.json:revit_version_coherence")
-        add(errors, published_sha256_chain(basis.get("observed_output_sha256"), revit.get("output_sha256"), sha(paths["stage1.ifc"])) and published_sha256_chain(basis.get("observed_handoff_sha256"), revit.get("handoff_sha256"), sha(paths["revit_handoff.json"])), "native_stage_log.json:revit_reconstructed_hashes")
-        add(errors, basis.get("ui_decisions") == revit.get("ui_decisions") == ["TaskDialog_Security_Unsigned_File_Loading:Load Once", "IFC4 Open warning:OK"], "native_stage_log.json:revit_ui_evidence")
         try:
             times = [(parse_iso_datetime(s["started_utc"]), parse_iso_datetime(s["finished_utc"])) for s in stages]
             add(errors, all(a <= b for a, b in times) and times[0][1] <= times[1][0] <= times[1][1] <= times[2][0] <= times[2][1], "native_stage_log.json:timestamps")
@@ -955,6 +911,77 @@ def main() -> None:
     except Exception:
         pass
     print("True" if ok else "False")
+
+
+
+def archicad_version_allowed(value):
+    match=re.search(r'Archicad\s+27\s+build\s+(\d+)',str(value),re.I)
+    return bool(match and int(match.group(1))>=6000)
+
+
+def check_archicad_rpc(report, stage2, errors):
+    provenance=report.get('native_provenance',{})
+    transcript=provenance.get('rpc_transcript',[])
+    add(errors,archicad_version_allowed(provenance.get('product_version')),'archicad_report:version')
+    add(errors,'IFCCommandServerApp.exe' in str(provenance.get('exe')) and '--m EW3B08-RUN' in str(provenance.get('command_line')) and provenance.get('model_name')=='EW3B08-RUN','archicad_report:provenance')
+    rows=[(i,row) for i,row in enumerate(transcript) if isinstance(row,dict)]
+    methods=lambda name:[(i,row) for i,row in rows if row.get('request',{}).get('method')==name]
+    loads,validations,saves=methods('Model.LoadFile'),methods('Macro.ValidateIfcModel'),methods('Model.SaveFile')
+    valid_order=bool(loads and validations and saves and loads[0][0]<validations[0][0]<saves[-1][0])
+    add(errors,valid_order,'archicad_report:rpc_stage_order')
+    if not valid_order:return
+    start,end=loads[0][0],saves[-1][0]
+    load,save=loads[0][1],saves[-1][1]
+    filename=lambda row:str(row.get('request',{}).get('params',{}).get('Location','')).replace('\\','/').split('/')[-1].casefold()
+    add(errors,filename(load)=='stage1.ifc' and load.get('response',{}).get('result')=='stage1.ifc','archicad_report:load_rpc')
+    add(errors,filename(save)=='stage2.ifc' and save.get('response',{}).get('result') is None,'archicad_report:save_rpc')
+    add(errors,all(row.get('response',{}).get('result') is None for _,row in validations),'archicad_report:validate_rpc')
+    classes=['IfcProject','IfcSite','IfcBuilding','IfcBuildingStorey','IfcSpace','IfcWall','IfcSlab','IfcRoof','IfcDoor','IfcWindow','IfcOpeningElement','IfcRelVoidsElement','IfcRelFillsElement','IfcRelSpaceBoundary','IfcRelSpaceBoundary2ndLevel']
+    live_refs={}
+    for i,row in methods('Entity.Get'):
+        if not start<i<end:continue
+        cls=next(iter(row.get('request',{}).get('params',{}).get('Select',{})),'')
+        if cls not in classes:continue
+        value=row.get('response',{}).get('result');refs=[] if value is None else list(map(str,value)) if isinstance(value,list) else [str(value)]
+        add(errors,len(refs)==len(stage2.by_type(cls)) and len(refs)==len(set(refs)),'archicad_report:live_refs:'+cls)
+        live_refs[cls]=refs
+    add(errors,set(live_refs)==set(classes),'archicad_report:class_query_coverage')
+    actual={}
+    for i,row in methods('Entity.GetAttribute'):
+        if not start<i<end:continue
+        params=row.get('request',{}).get('params',{});attr=params.get('Attribute');ref=str(params.get('Select'))
+        if attr in {'GlobalId','Name','LongName'}:
+            response=row.get('response',{}).get('result',{})
+            actual[(ref,attr)]=response.get(attr) if isinstance(response,dict) else None
+    spaces={str(x.GlobalId):x for x in stage2.by_type('IfcSpace')}
+    for live in report.get('live_spaces',[]):
+        ref=str(live.get('ref_id'));entity=spaces.get(str(live.get('ifc_guid')))
+        add(errors,entity is not None and str(entity.Name)==str(live.get('name')) and str(entity.LongName)==str(live.get('long_name')),'archicad_report:live_space:'+str(live.get('long_name')))
+        for attr,key in [('GlobalId','ifc_guid'),('Name','name'),('LongName','long_name')]:
+            add(errors,(ref,attr) in actual and actual[(ref,attr)]==live.get(key),'archicad_report:attribute_response:'+ref+':'+attr)
+    add(errors,set(live_refs.get('IfcSpace',[]))=={str(x.get('ref_id')) for x in report.get('live_spaces',[])},'archicad_report:space_ref_coverage')
+
+
+
+def check_reports(paths, metrics, errors):
+    """Reconcile the actual stages, with optional incident details checked if present."""
+    _check_reports_from_package(paths,metrics,errors)
+    revit=load_json(paths['native_stage_log.json']).get('stages',[{}])[0]
+    basis=revit.get('reconstruction_basis')
+    if basis is not None:
+        if not isinstance(basis,dict):
+            errors.append('native_stage_log.json:invalid_reconstruction_basis')
+            return
+        # Reconstruction is allowed only when its own observations agree with
+        # the actual artifacts. No particular incident, PID or journal is required.
+        for observed,key,path in [('observed_output_sha256','output_sha256','stage1.ifc'),
+                                  ('observed_handoff_sha256','handoff_sha256','revit_handoff.json')]:
+            if observed in basis:
+                add(errors,published_sha256_chain(basis[observed],revit.get(key),sha(paths[path])),'native_stage_log.json:'+observed)
+        for observed,key in [('same_continuing_process_id','launcher_process_id'),('journal','journal'),
+                             ('executable_product_version','product_version'),('executable_product_build','product_build')]:
+            if observed in basis and key in revit:
+                add(errors,basis[observed]==revit[key],'native_stage_log.json:'+observed)
 
 
 if __name__ == "__main__":

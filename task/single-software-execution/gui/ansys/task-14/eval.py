@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 import subprocess
 
@@ -102,8 +103,13 @@ def extract_predictions(mapdl) -> dict:
     mapdl.file(RESULT_FILE.stem, RESULT_FILE.suffix.lstrip("."))
     mapdl.set(1, 1)
 
+    # Complex harmonic solutions may contain two records at the same frequency.
+    frequencies = list(map(float, mapdl.post_processing.frequency_values))
+    if not frequencies or not all(math.isfinite(f) for f in frequencies):
+        raise ValueError("Missing or invalid harmonic frequencies.")
     free = node_at(mapdl, x=500.0, y=0.0, z=0.0)
     return {
+        "max_excitation_error_hz": max(abs(f - 5.0) for f in frequencies),
         "free_end_uy_mm": float(mapdl.get_value("NODE", free, "U", "Y")),
     }
 
@@ -183,6 +189,48 @@ def _check_bounds_from_instruction(mapdl, task_name: str) -> bool:
     return True
 
 
+def _material_properties_match(mapdl):
+    # Inspect the materials assigned to the modeled body, excluding support,
+    # contact and other auxiliary elements with their own material IDs.
+    mapdl.allsel()
+    mesh = mapdl.mesh
+    material_ids = {
+        int(material) for kind, material in zip(mesh.etype, mesh.material_type)
+        if int(kind) in {188}
+    }
+    if not material_ids:
+        return False
+    # Numerical tolerance covers input/storage precision in the stated units.
+    requirements = (
+        (("EX",), (210000.0,)),
+        (("PRXY", "NUXY"), (0.3,)),
+        (("DENS",), (7.85e-09,)),
+    )
+    for material_id in material_ids:
+        for labels, targets in requirements:
+            actual = None
+            for label in labels:
+                try:
+                    value = float(mapdl.get_value(label, material_id, "TEMP", 20))
+                except (RuntimeError, ValueError, TypeError):
+                    continue
+                if value != 0:
+                    actual = value
+                    break
+            # MAPDL also supports an isotropic elastic table instead of MP data.
+            if actual is None and labels[0] in {"EX", "PRXY"}:
+                index = 1 if labels[0] == "EX" else 2
+                try:
+                    actual = float(mapdl.get_value(
+                        "ELASTIC", material_id, "TEMP", 20, "CONST", index, "ISOT"
+                    ))
+                except (RuntimeError, ValueError, TypeError):
+                    return False
+            if actual is None or not any(math.isclose(actual, target, rel_tol=1e-4) for target in targets):
+                return False
+    return True
+
+
 def strict_process_check(mapdl, pred):
     import math
     import re
@@ -213,21 +261,11 @@ def strict_process_check(mapdl, pred):
         return False
     by_node = dict(zip(node_numbers, coordinates))
     element_text = str(mapdl.run("ETLIST,ALL")).upper()
-    material_text = str(mapdl.run("MPLIST,ALL")).upper()
     dlist = constraints(str(mapdl.run("DLIST,ALL,ALL")))
 
     if "BEAM188" not in element_text or int(mapdl.get_value("ELEM", 0, "COUNT")) != 20:
         return False
-    material = {
-        label: float(match.group(1))
-        for label in ("EX", "NUXY", "DENS")
-        if (match := re.search(rf"\b{label}\b[^\r\n]*\r?\n\s*({FLOAT})", material_text))
-    }
-    if not (
-        close(material.get("EX"), 210000.0, 210.0)
-        and close(material.get("NUXY"), 0.3, 3.0e-4)
-        and close(material.get("DENS"), 7.85e-9, 7.85e-12)
-    ):
+    if not _material_properties_match(mapdl):
         return False
     fixed = {node for node, xyz in by_node.items() if abs(xyz[0]) <= 1.0e-6}
     loaded = {node for node, xyz in by_node.items() if abs(xyz[0]-500.0) <= 1.0e-6}
@@ -244,7 +282,15 @@ def strict_process_check(mapdl, pred):
     return close(frequency, 5.0, 1.0e-4) and math.isfinite(float(pred["free_end_uy_mm"]))
 
 
+def solution_matches_instruction(pred: dict) -> bool:
+    if not all(math.isfinite(float(value)) for value in pred.values()):
+        return False
+    return pred["max_excitation_error_hz"] <= 1e-4
+
+
 def passes_process_checks(mapdl, pred: dict, task_name: str) -> bool:
+    if not solution_matches_instruction(pred):
+        return False
     if not strict_process_check(mapdl, pred):
         return False
 
@@ -284,8 +330,29 @@ def passes_process_checks(mapdl, pred: dict, task_name: str) -> bool:
 
     return True
 
+def result_material_conflicts(path: Path) -> bool:
+    """Prove a saved material contradicts the task when scalar MP records suffice.
+
+    A missing reader, a table-based material, or an older record format leaves
+    the decision to the original MAPDL model and solution checks.
+    """
+    try:
+        from ansys.mapdl.reader import read_binary
+
+        result = read_binary(str(path))
+        values = [row.get("EX") for row in result.materials.values()]
+        if not values or any(not isinstance(v, (float, int)) for v in values):
+            return False
+        targets = (210000.0,)
+        # Ignore unused materials: reject here only if no material definition
+        # in the result can supply the required scalar property.
+        return all(not any(math.isclose(v, target, rel_tol=1e-4) for target in targets)
+                   for v in values)
+    except Exception:
+        return False
+
+
 def evaluate() -> bool:
-    _kill_ansys_related()
     _cleanup_known_generated_scripts(DESKTOP)
 
     if has_forbidden_script_file(DESKTOP):
@@ -294,6 +361,10 @@ def evaluate() -> bool:
     if any(not is_nonempty_file(p) for p in REQUIRED_FILES):
         return False
 
+    if result_material_conflicts(RESULT_FILE):
+        return False
+
+    _kill_ansys_related()
     mapdl = None
     ok = False
     try:

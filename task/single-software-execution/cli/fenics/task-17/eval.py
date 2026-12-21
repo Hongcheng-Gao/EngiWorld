@@ -1,25 +1,12 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import argparse
 import ast
-import json
 import math
-import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
-
-
-FLOAT_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?(?![A-Za-z0-9_])")
-
-
-def is_result_artifact(path: Path) -> bool:
-    name = path.name.lower()
-    return (
-        any(k in name for k in ("summary", "result", "report", "diagnosis"))
-        or path.suffix.lower() in {".txt", ".csv", ".xy", ".result"}
-    )
 
 
 def is_nonempty_file(path: Path) -> bool:
@@ -30,19 +17,64 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")
 
 
-def parse_floats(text: str) -> list[float]:
-    out: list[float] = []
-    for token in FLOAT_RE.findall(text):
-        try:
-            out.append(float(token))
-        except (TypeError, ValueError):
+def valid_report(text: str) -> bool:
+    fields = text.strip().split(",")
+    if len(fields) != 2:
+        return False
+    try:
+        values = [float(field) for field in fields]
+    except ValueError:
+        return False
+    if not all(math.isfinite(value) for value in values):
+        return False
+    center, maximum = values
+    return abs(center - 0.0737) <= 0.005 and abs(maximum - 0.0737) <= 0.005 and abs(center - maximum) <= 0.002
+
+
+def vtk_files(root: Path) -> dict[Path, tuple[int, int]]:
+    return {
+        p: (p.stat().st_mtime_ns, p.stat().st_size)
+        for p in root.rglob("*") if p.is_file() and p.suffix.lower() in {".pvd", ".vtu", ".pvtu"}
+    }
+
+
+def wrote_vtk(root: Path, before: dict[Path, tuple[int, int]]) -> bool:
+    changed = {path for path, state in vtk_files(root).items() if before.get(path) != state}
+    for path in changed:
+        if path.suffix.lower() != ".pvd":
             continue
-    return out
+        try:
+            xml = ET.parse(path).getroot()
+            datasets = xml.findall("./Collection/DataSet")
+            if xml.get("type") == "Collection" and datasets and all(
+                (path.parent / node.attrib["file"]).resolve() in changed for node in datasets
+            ):
+                return True
+        except (ET.ParseError, KeyError, OSError):
+            continue
+    return False
 
 
-def write_result(path: Path, value: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"result": int(1 if value else 0)}, ensure_ascii=False) + "\n", encoding="utf-8")
+DIAGNOSIS_TOPICS = [
+    ("bilinear", "inner", "dot", "scalar product", "内积", "双线性"),
+    ("point", "coordinate", "evaluate at", "点值", "坐标"),
+    ("summary", "report", "maximum", "nodal max", "汇总", "最大值"),
+]
+
+
+def diagnosis_covers_requirements(text: str) -> bool:
+    """Check diagnosis.txt only against what the task asks for.
+
+    The task requires at least 100 characters that address each failure: the
+    bilinear form, the point evaluation and the missing summary output. The
+    repairs themselves are verified by rerunning fixed.py, so the wording of the
+    explanation (for example how it describes the commented point call) is not
+    graded for technical claims the task does not state.
+    """
+    if len(text.strip()) < 100:
+        return False
+    lower = text.casefold()
+    return all(any(term in lower for term in topic) for topic in DIAGNOSIS_TOPICS)
 
 
 def check_task(root: Path) -> bool:
@@ -54,43 +86,50 @@ def check_task(root: Path) -> bool:
     script = root / "fixed.py"
     source = read_text(script)
     try:
-        ast.parse(source, filename=str(script))
+        tree = ast.parse(source, filename=str(script))
     except SyntaxError:
         return False
-    normalized = re.sub(r"\s+", "", source)
-    required_code = ("fromdolfinimport", "inner(grad(u),grad(v))*dx", "solve(a==L,u_sol,bc)", "Point(0.5,0.5)", "get_local()")
-    if any(fragment not in normalized for fragment in required_code):
+    aliases = {
+        alias.asname: alias.name
+        for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+        for alias in node.names if alias.asname
+    }
+
+    def call_name(node):
+        if isinstance(node, ast.Name):
+            return aliases.get(node.id, node.id)
+        return node.attr if isinstance(node, ast.Attribute) else None
+
+    imports_dolfin = any(
+        isinstance(node, ast.ImportFrom) and node.module in {"dolfin", "fenics"}
+        or isinstance(node, ast.Import) and any(name.name in {"dolfin", "fenics"} for name in node.names)
+        for node in ast.walk(tree)
+    )
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    if not imports_dolfin or not any(call_name(call.func) == "solve" for call in calls):
         return False
 
-    diagnosis = read_text(root / "diagnosis.txt")
-    if len(diagnosis.strip()) < 100:
-        return False
-    diagnosis_lower = diagnosis.lower()
-    if any(term not in diagnosis_lower for term in ("inner", "grad", "point", "summary")):
+    if not diagnosis_covers_requirements(read_text(root / "diagnosis.txt")):
         return False
 
     summary = root / "fixed_summary.txt"
-    summary.unlink(missing_ok=True)
+    if not valid_report(read_text(summary)):
+        return False
+    before = vtk_files(root.resolve())
+    original_report = summary.read_bytes()
+    summary.unlink()
     try:
         completed = subprocess.run(
-            [sys.executable, str(script)], cwd=root, stdout=subprocess.PIPE,
+            [sys.executable, str(script.resolve())], cwd=root, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, timeout=120, check=False,
         )
+        return (completed.returncode == 0 and is_nonempty_file(summary)
+                and valid_report(read_text(summary)) and wrote_vtk(root.resolve(), before))
     except (OSError, subprocess.SubprocessError):
         return False
-    if completed.returncode != 0 or not is_nonempty_file(summary):
-        return False
+    finally:
+        summary.write_bytes(original_report)
 
-    vals = parse_floats(read_text(summary))
-    if len(vals) != 2 or not all(math.isfinite(value) for value in vals):
-        return False
-    center, mx = vals[0], vals[1]
-
-    if abs(center - 0.0737) > 0.005 or abs(mx - 0.0737) > 0.005:
-        return False
-    if abs(center - mx) > 0.002:
-        return False
-    return True
 
 def evaluate() -> int:
     root = Path("/home/user/Desktop")

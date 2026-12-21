@@ -11,20 +11,29 @@ Cylindrical transform test - CalculiX (task06)
 *Elastic
 210000.0, 0.3
 *Solid Section, elset=All_Elements, material=Steel
+*Nset, nset=Nall
+1,2,3,4
 *Nset, nset=Bottom
 1,2
 *Nset, nset=Outer
 2,3
+*Nset, nset=Inner
+1,4
+** Cylindrical system centered at the origin, axis = global Y (the CAX4 symmetry axis).
+** Local DOF 1 = UR, 2 = UT, 3 = axial (global Y).
+*Transform, nset=Nall, type=C
+0.,0.,0.,0.,1.,0.
 *Step
 *Static
 *Boundary
-Bottom,2,2,0.
-Outer,1,1,0.
+** UY=0 on the bottom edge (axial = local DOF 3)
+Bottom,3,3,0.
+** UT=0 on the outer-wall nodes (local DOF 2)
+Outer,2,2,0.
 *Dload
-All_Elements,P2,10.0
-*Node Print, NSET=Bottom
-U
-*Node Print, NSET=Outer
+** 10 MPa radial pressure on the inner wall r=50 (CAX4 face 4, nodes 4-1)
+All_Elements,P4,10.0
+*Node Print, NSET=Nall
 U
 *El Print, ELSET=All_Elements
 S

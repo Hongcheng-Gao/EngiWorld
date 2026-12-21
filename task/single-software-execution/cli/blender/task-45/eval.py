@@ -53,7 +53,13 @@ def _inspect(blend_path, obj_name):
 
 def eval_outputs(blend_path, expected=None, postconfig=None):
     import bpy
-    init_path = os.path.join(os.path.dirname(__file__), "init_file", "scene.blend")
+    # The task uploads the initial scene to Desktop/scene.blend.
+    candidates = [
+        "/home/user/Desktop/scene.blend",
+        os.path.join(os.path.dirname(__file__), "scene.blend"),
+        os.path.join(os.path.dirname(__file__), "init_file", "scene.blend"),
+    ]
+    init_path = next((p for p in candidates if os.path.isfile(p)), candidates[0])
     if not os.path.isfile(blend_path):
         return False
     init = _inspect(init_path, "Part")
@@ -87,7 +93,7 @@ def _have_bpy() -> bool:
 
 def _run_via_blender() -> bool:
     proc = subprocess.run(
-        [BLENDER_PATH, "--background", "--factory-startup", "--python", __file__],
+        [BLENDER_PATH, "--background", "--factory-startup", "--python-exit-code", "1", "--python", __file__],
         capture_output=True,
         text=True,
         encoding="utf-8",

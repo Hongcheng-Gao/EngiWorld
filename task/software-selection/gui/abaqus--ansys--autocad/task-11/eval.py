@@ -56,12 +56,14 @@ def write_detail(root, passed):
         pass
 
 
-def has_solver_artifact(root):
-    solver_suffixes = {'.cae', '.odb', '.db', '.rst', '.rth', '.wbpj'}
+def has_single_solver_format(root):
     try:
-        return any(p.is_file() and p.suffix.lower() in solver_suffixes and is_nonempty(p) for p in root.iterdir())
-    except Exception:
+        suffixes = {path.suffix.lower() for path in root.iterdir() if path.is_file()}
+    except OSError:
         return False
+    abaqus = bool(suffixes & {'.cae', '.odb'})
+    ansys = bool(suffixes & {'.db', '.wbpj', '.rst', '.rth'})
+    return abaqus != ansys and '.dwg' not in suffixes
 
 
 def check_cli_metrics_json(root):
@@ -676,9 +678,54 @@ def _fixed_face_has_all_translations(model, part, axis, target):
     for xyz in face_nodes:
         for component in covered:
             if not any(_same_xyz(xyz, candidate) for candidate in covered[component]):
-                log('strict check: fixed face is not fully constrained in %s' % component.upper())
-                return False
+                log('strict check: fixed face is not resolved as fully constrained in %s from the CAE' % component.upper())
+                return _fixed_face_zero_in_odb(axis, target)
     return True
+
+def _fixed_face_zero_in_odb(axis, target):
+    # Fallback when the CAE cannot resolve a BC region to nodes (sets picked on geometry,
+    # internal sets, dependent instances). A fully fixed face has zero U1-U3 in the solved
+    # static step while the rest of the beam moves.
+    try:
+        odb = openOdb(path=ODB_PATH, readOnly=True)
+    except Exception as exc:
+        log('strict check: cannot open ODB for the fixed-face check: %s' % exc)
+        return False
+    try:
+        face = set()
+        for iname in odb.rootAssembly.instances.keys():
+            for node in odb.rootAssembly.instances[iname].nodes:
+                if abs(float(node.coordinates[axis]) - target) <= 0.05:
+                    face.add((ci(iname), node.label))
+        if not face:
+            log('strict check: no ODB nodes on the fixed face')
+            return False
+        frame = None
+        for sname in odb.steps.keys():
+            frames = odb.steps[sname].frames
+            if len(frames) and 'U' in frames[-1].fieldOutputs.keys():
+                frame = frames[-1]
+        if frame is None:
+            log('strict check: no displacement output for the fixed-face check')
+            return False
+        max_all = 0.0
+        max_face = 0.0
+        for v in frame.fieldOutputs['U'].values:
+            mag = max(abs(float(c)) for c in v.data[:3])
+            max_all = max(max_all, mag)
+            inst = getattr(v, 'instance', None)
+            if ((ci(inst.name) if inst is not None else ''), v.nodeLabel) in face:
+                max_face = max(max_face, mag)
+        if max_all <= 0.0 or max_face > 1.0e-6 * max_all + 1.0e-12:
+            log('strict check: fixed face moves in the solved step (max %g of %g)' % (max_face, max_all))
+            return False
+        log('fixed face confirmed by zero displacement in the ODB')
+        return True
+    finally:
+        try:
+            odb.close()
+        except Exception:
+            pass
 
 def _has_five_mm_mesh_evidence(part, element_count, node_count):
     try:
@@ -717,31 +764,25 @@ def _part_element_types(part):
         pass
     return out
 
-def _material_ok(model, domain):
-    materials = _repo_values(model.materials)
-    if not materials:
-        log('strict check: no material')
+def _material_ok(model, part):
+    # Each active section must use the specified material. Ignore unused
+    # materials in the CAE library and the order in which they were created.
+    assignments = [a for a in part.sectionAssignments if not getattr(a, 'suppressed', False)]
+    if not assignments:
         return False
-    material = materials[0]
-    elastic = _material_numbers(material, 'elastic')
-    if domain not in ('transient_heat_block_gui', 'transient_thermal_conduction_gui', 'steady_state_thermal_block_gui'):
-        expected = {
-            'constrained_thermal_stress_b_gui': (70000.0, 0.33),
-        }.get(domain, (210000.0, 0.3))
-        if len(elastic) < 2 or not _near(elastic[0], expected[0], 0.01) or not _near(elastic[1], expected[1], 0.02):
-            log('strict check: elastic constants mismatch %s expected=%s' % (elastic, expected))
+    for assignment in assignments:
+        section_key = find_key(model.sections, assignment.sectionName)
+        if section_key is None:
             return False
-    if domain in ('cantilever_modal_a_gui', 'cantilever_modal_b_gui', 'fixed_fixed_beam_modal_gui'):
-        density = _material_numbers(material, 'density')
-        target = {'cantilever_modal_a_gui': 7.8e-9, 'cantilever_modal_b_gui': 7.95e-9}.get(domain, 7.85e-9)
-        if not density or not _near(density[0], target, 0.03, 1.0e-12):
-            log('strict check: density mismatch %s target=%s' % (density, target))
+        material_name = getattr(model.sections[section_key], 'material', '')
+        material_key = find_key(model.materials, material_name)
+        if material_key is None:
             return False
-    if domain in ('transient_heat_block_gui', 'transient_thermal_conduction_gui', 'steady_state_thermal_block_gui'):
-        conductivity = _material_numbers(material, 'conductivity')
-        target = {'transient_heat_block_gui': 0.045}.get(domain, 0.05)
-        if not conductivity or not _near(conductivity[0], target, 0.03):
-            log('strict check: conductivity mismatch %s target=%s' % (conductivity, target))
+        material = model.materials[material_key]
+        elastic = getattr(getattr(material, 'elastic', None), 'table', ())
+        if not elastic or any(len(row) < 2 or not _near(row[0], 210000.0, 1e-4)
+                              or not _near(row[1], 0.3, 1e-4) for row in elastic):
+            log('strict check: assigned elastic constants mismatch for %s' % material_name)
             return False
     return True
 
@@ -758,7 +799,53 @@ def _has_step_text(steps, token):
     token = ci(token)
     return any(token in step_text(step) for step in steps)
 
+def _keyword_cload_at_single_node(model, component, magnitude, target):
+    # Loads defined in the initial step are only stored per analysis step, so the load
+    # object itself may expose no cf1-cf3. The keyword block always records them as
+    # '*Cload / <set>, <dof>, <value>'; resolve the set and check its single node.
+    try:
+        dof = int(component[-1])
+        model.keywordBlock.synchVersions(storeNodesAndElements=False)
+        text = '\n'.join(str(x) for x in model.keywordBlock.sieBlocks)
+    except Exception:
+        return False
+    assembly = model.rootAssembly
+    in_cload = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('**'):
+            continue
+        if line.startswith('*'):
+            in_cload = line.upper().startswith('*CLOAD')
+            continue
+        if not in_cload:
+            continue
+        parts = [p.strip() for p in line.split(',')]
+        if len(parts) < 3:
+            continue
+        try:
+            if int(parts[1]) != dof or not _near(float(parts[2]), magnitude, 0.01):
+                continue
+        except ValueError:
+            continue
+        nodes = []
+        for repo_name in ('sets', 'allInternalSets'):
+            try:
+                repo = getattr(assembly, repo_name)
+                for key in repo.keys():
+                    if ci(key) == ci(parts[0]):
+                        nodes.extend(_all_region_nodes(repo[key].nodes))
+            except Exception:
+                pass
+        if len(nodes) == 1:
+            xyz = _node_xyz(nodes[0])
+            if xyz is not None and len(xyz) == len(target) and all(_near(a, b, 0.0, 0.05) for a, b in zip(xyz, target)):
+                return True
+    return False
+
 def _task_load_at_single_node(model, component, magnitude, target):
+    if _keyword_cload_at_single_node(model, component, magnitude, target):
+        return True
     for load in _repo_values(model.loads):
         value = getattr(load, component, None)
         if not _near(value, magnitude, 0.01):
@@ -776,7 +863,7 @@ def _task_load_at_single_node(model, component, magnitude, target):
 
 def check_abaqus_task_specific(model, part):
     domain = SPEC.get('domain', '')
-    if not _material_ok(model, domain):
+    if not _material_ok(model, part):
         return False
     steps = _step_objects(model)
     types = _part_element_types(part)
@@ -1240,15 +1327,39 @@ def check_ansys_geometry(mapdl):
         return False
 
 
-def check_ansys_materials(mapdl):
-    text = _safe_run(mapdl, 'MPLIST,ALL')
-    if text.strip() and 'NO MATERIAL' not in text.upper() and 'ERROR' not in text.upper():
-        return True
-    try:
-        count = _try_get(mapdl, 'MAT', 0, 'COUNT')
-        return count is not None and count >= 1
-    except Exception:
+def check_beam_materials(mesh, read_property, require_values):
+    required = {'EX': 210000.0, 'PRXY': 0.3}
+    assigned = {int(mat) for mat, etype in zip(mesh.material_type, mesh.etype)
+                if int(etype) in (185, 186, 187)}
+    if not assigned:
         return False
+    for material_id in assigned:
+        for label, expected in required.items():
+            value = read_property(material_id, label)
+            if label == 'PRXY' and (value is None or
+                                    (not getattr(value, 'ndim', 0) and float(value) == 0.0)):
+                value = read_property(material_id, 'NUXY')
+            if value is None:
+                if require_values:
+                    log('material %s is missing %s' % (material_id, label))
+                    return False
+                continue
+            # The binary reader returns [temperature, value] rows for a table.
+            values = value[1] if getattr(value, 'ndim', 0) == 2 else (value,)
+            if not len(values) or not all(_close(v, expected, rel=1e-4, absolute=1e-15)
+                                          for v in values):
+                log('material %s %s: observed %s, expected %s' %
+                    (material_id, label, value, expected))
+                return False
+    return True
+
+
+def check_ansys_materials(mapdl):
+    mapdl.allsel()
+    return check_beam_materials(
+        mapdl.mesh, lambda material_id, label: _try_get(mapdl, label, material_id, 'TEMP', 0),
+        require_values=True,
+    )
 
 
 def check_ansys_boundary_loads(mapdl):
@@ -1412,6 +1523,13 @@ def check_ansys_result_binary(result_path):
     except Exception as exc:
         log('strict binary result reader failed: %s' % exc)
         return False
+    # Material tables are optional in the RST. Compare any stored values with
+    # the physical task in addition to querying the assigned material in the DB.
+    if result._geometry_header.get('ptrMAT'):
+        tables = result.materials
+        if not check_beam_materials(result.mesh, lambda mid, prop: tables.get(mid, {}).get(prop),
+                                    require_values=False):
+            return False
     domain = TASK_SPEC.get('domain', '')
     nodes = np.asarray(result.mesh.nodes, dtype=float)
     if nodes.size == 0 or int(result.nsets) < 1:
@@ -1435,12 +1553,15 @@ def check_ansys_result_binary(result_path):
         'constrained_thermal_stress_b_gui': 185, 'transient_heat_block_gui': 70,
         'thermal_stress_bar_gui': 185, 'cantilever_modal_b_gui': 185,
         'thin_plate_buckling_b_gui_only': 181, 'plate_hole_tension_gui_only': 181,
-        'solid_cantilever_static_gui': 185, 'axisymmetric_circular_plate_static_gui': 183,
+        'axisymmetric_circular_plate_static_gui': 183,
         'plane_stress_plate_hole_gui': 183, 'transient_thermal_conduction_gui': 70,
         'fixed_fixed_beam_modal_gui': 188, 'axisymmetric_thick_cylinder_pressure_gui': 183,
         'coupled_thermal_structural_bar_gui': 185, 'column_eigen_buckling_gui': 188,
         'steady_state_thermal_block_gui': 70,
     }.get(domain)
+    if domain == 'solid_cantilever_static_gui' and element_types.isdisjoint((185, 186, 187)):
+        log('strict binary check: structural solid elements are missing')
+        return False
     if required_type is not None and required_type not in element_types:
         log('strict binary check: element type mismatch %s expected %s' % (sorted(element_types), required_type))
         return False
@@ -1510,6 +1631,9 @@ def check_ansys_result_binary(result_path):
         z_divisions = len(set(round(float(v), 3) for v in nodes[:, 2]))
         if element_count < 60 or node_count < 100 or x_divisions < 3 or y_divisions < 3 or z_divisions < 19:
             log('strict binary check: mesh is too coarse for the requested 5 mm global size')
+            return False
+        if any(code in (1, 3) and abs(value) > 1.0e-7 for code, value, xyz in forces):
+            log('strict binary check: concentrated force must act only along minus Y')
             return False
         active = [(value, xyz) for code, value, xyz in forces if code == 2 and abs(value) > 1.0e-9]
         if len(active) != 1 or not _close(active[0][0], -100.0, 0.01) or active[0][1] is None or any(abs(a-b) > 0.1 for a,b in zip(active[0][1], (5.0, 10.0, 100.0))):
@@ -1622,8 +1746,8 @@ def evaluate():
     if not root.is_dir():
         log('result directory missing')
         return False, desktop
-    if not has_solver_artifact(root):
-        log('no solver result artifact found')
+    if not has_single_solver_format(root):
+        log('submit native artifacts from only the selected analysis tool')
         return False, desktop
     if not check_cli_metrics_json(root):
         return False, desktop

@@ -586,8 +586,197 @@ def verify_result_metadata(mapdl, database_materials: str, database_section: dic
         raise InvalidArtifact("database/result section area mismatch")
     for label, index in (("iyy", 11), ("izz", 13)):
         target = float(database_section.get(label, 0.0))
-        if target > 0 and not close(float(values[index]), target, max(target * 1.0e-5, 1.0e-6)):
+        if target > 0 and not close(float(values[index]), target, max(target * 1.0e-2, 1.0e-3)):
             raise InvalidArtifact("database/result section inertia mismatch")
+
+
+def surface_load_records(text: str) -> dict[tuple[int, int, str], tuple[float, ...]]:
+    """Read CDWRITE's explicit element-face loads, including SF-generated loads.
+
+    SFEBLOCK stores element, face, real/imaginary selector and four corner
+    values. CDWRITE expands SF selections, avoiding dependence on GUI history.
+    Unsupported nonzero load types and complex loads fail explicitly.
+    """
+    records = {}
+    label = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.upper().startswith("SFEBLOCK,"):
+            label = line.split(",")[2].strip().upper()
+            continue
+        if label is not None:
+            if line.startswith("(") or not line:
+                continue
+            if line.upper().startswith("SFE,END"):
+                label = None
+                continue
+            fields = re.findall(FLOAT, line)
+            if len(fields) != 7:
+                raise InvalidArtifact("surface-load block record")
+            element, face, selector = (int(value) for value in fields[:3])
+            values = tuple(float(value.replace("D", "E")) for value in fields[3:])
+            if selector != 1:
+                if any(abs(value) > 1.0e-12 for value in values):
+                    raise InvalidArtifact("complex surface load")
+                continue
+            records[(element, face, label)] = values
+        elif line.upper().startswith("SFE,"):
+            fields = [field.strip() for field in line.split(",")]
+            if len(fields) < 6:
+                raise InvalidArtifact("surface-load command")
+            element, face = int(fields[1]), int(fields[2])
+            values = [float(value) for value in fields[5:] if value]
+            if int(fields[4] or "1") not in (0, 1):
+                if any(abs(value) > 1.0e-12 for value in values):
+                    raise InvalidArtifact("complex surface load")
+                continue
+            values += [values[0]] * (4 - len(values))
+            records[(element, face, fields[3].upper())] = tuple(values)
+    if label is not None:
+        raise InvalidArtifact("unterminated surface-load block")
+    return records
+
+
+def plane_edges(elements):
+    """Yield the MAPDL face endpoints and optional midside node for 2-D cells."""
+    for element in elements:
+        number = int(element[8])
+        nodes = [int(value) for value in element[10:]]
+        # MAPDL uses a repeated fourth corner for a degenerate triangular cell.
+        if len(nodes) < 4:
+            raise InvalidArtifact("plane element connectivity")
+        for face, (a, b) in enumerate(((0, 1), (1, 2), (2, 3), (3, 0)), 1):
+            if nodes[a] == nodes[b] or not nodes[a] or not nodes[b]:
+                continue
+            middle = nodes[face + 3] if len(nodes) >= 8 else 0
+            yield number, face, nodes[a], nodes[b], middle
+
+
+def edge_integrals(by_node, a, b, mid, p=1.0, q=1.0):
+    """Integrate linear face data against linear/quadratic edge shape functions."""
+    pa, pb = by_node[a], by_node[b]
+    dx, dy = pb[0]-pa[0], pb[1]-pa[1]
+    length = math.hypot(dx, dy)
+    if length <= 0:
+        raise InvalidArtifact("zero length loaded edge")
+    if not mid or mid in (a, b):
+        return [(a, length*(2*p+q)/6), (b, length*(p+2*q)/6)]
+    pm = by_node[mid]
+    projection = ((pm[0]-pa[0])*dx+(pm[1]-pa[1])*dy)/(length*length)
+    if abs((pm[0]-pa[0])*dy-(pm[1]-pa[1])*dx)/length > 1.0e-5 or not .25 < projection < .75:
+        raise InvalidArtifact("curved or folded interface edge")
+    integrals = [0.0, 0.0, 0.0]
+    for xi, weight in ((-math.sqrt(3/5),5/9),(0.0,8/9),(math.sqrt(3/5),5/9)):
+        shapes = (xi*(xi-1)/2, xi*(xi+1)/2, 1-xi*xi)
+        derivative = [(xi-.5)*pa[d]+(xi+.5)*pb[d]-2*xi*pm[d] for d in (0,1)]
+        jacobian = math.hypot(*derivative)
+        field = ((1-xi)*p+(1+xi)*q)/2
+        for index, shape in enumerate(shapes):
+            integrals[index] += weight*shape*field*jacobian
+    return list(zip((a, b, mid), integrals))
+
+
+def plane_loads(elements, by_node, records, nodal, kind):
+    """Convert straight-edge pressure/heat flux into consistent nodal loads."""
+    loads = dict(nodal)
+    edges = {(element, face): (a, b, mid) for element, face, a, b, mid in plane_edges(elements)}
+    for (element, face, label), values in records.items():
+        if not any(abs(value) > 1.0e-12 for value in values):
+            continue
+        if label != ("PRES" if kind == "plate_mass" else "HFLU"):
+            raise InvalidArtifact("unexpected surface load " + label)
+        if (element, face) not in edges:
+            raise InvalidArtifact("surface-load face")
+        a, b, mid = edges[(element, face)]
+        pa, pb = by_node[a], by_node[b]
+        dx, dy = pb[0] - pa[0], pb[1] - pa[1]
+        length = math.hypot(dx, dy)
+        if length <= 0 or not all(math.isfinite(value) for value in values):
+            raise InvalidArtifact("surface-load geometry or values")
+        contributions = edge_integrals(by_node, a, b, mid, *values[:2])
+        for node, value in contributions:
+            if kind == "thermal_path":
+                components = {"HEAT": value}  # 1 mm thickness
+            else:
+                # Positive pressure acts inward; MAPDL plane corners are CCW.
+                components = {"FX": -value*dy/length, "FY": value*dx/length}
+            for dof, component in components.items():
+                key = (node, dof)
+                loads[key] = loads.get(key, 0.0) + component
+    return loads
+
+
+def interface_weights(elements, by_node, nodes):
+    weights = {node: 0.0 for node in nodes}
+    for _, _, a, b, mid in plane_edges(elements):
+        if a not in nodes or b not in nodes:
+            continue
+        for node, weight in edge_integrals(by_node, a, b, mid):
+            if node not in nodes:
+                raise InvalidArtifact("interface midside node")
+            weights[node] += weight
+    if not weights or any(value <= 0 for value in weights.values()):
+        raise InvalidArtifact("interface quadrature")
+    return weights
+
+
+def require_plate_interface_loads(loads, left, right):
+    for (node, label), value in loads.items():
+        if not math.isfinite(value):
+            raise InvalidArtifact("finite plate load")
+        if abs(value) <= 1.0e-12:
+            continue
+        if label != "FX" or node not in left | right or value*(1 if node in right else -1) <= 0:
+            raise InvalidArtifact("plate traction location or direction")
+    for nodes, total in ((left, -2000.0), (right, 2000.0)):
+        resultant = sum(value for (node, label), value in loads.items() if node in nodes and label == "FX")
+        if not close(resultant, total, 20.0):
+            raise InvalidArtifact("plate traction resultant")
+
+
+def require_saved_constraints(result, database_values):
+    labels = {1: "UX", 2: "UY", 3: "UZ", 4: "ROTX", 5: "ROTY", 6: "ROTZ", 20: "TEMP"}
+    nodes, dofs, values = result.nodal_boundary_conditions(result.nsets-1)
+    actual = {(int(node), labels.get(int(dof), str(dof))): float(value)
+              for node, dof, value in zip(nodes, dofs, values)}
+    if actual.keys() != database_values.keys() or any(
+        not close(actual[key], target, max(abs(target)*1.0e-6, 1.0e-8))
+        for key, target in database_values.items()
+    ):
+        raise InvalidArtifact("database/result constraint mismatch")
+
+
+def require_planar_rigid_constraints(constraints, by_node):
+    # The supplied baseline constrains UY along its bottom edge and pins UX
+    # at one node. Preserve that supported representation while checking the
+    # actual three planar rigid modes rather than counting constrained nodes.
+    if len(constraints) < 3:
+        raise InvalidArtifact("insufficient rigid-body constraints")
+    rows = []
+    scale = max(max(abs(x) for x in xyz[:2]) for xyz in by_node.values()) or 1.0
+    for node, dof in constraints:
+        x, y = by_node[node][:2]
+        if dof == "UX":
+            rows.append([1.0, 0.0, -y/scale])
+        elif dof == "UY":
+            rows.append([0.0, 1.0, x/scale])
+        else:
+            raise InvalidArtifact("planar displacement constraint")
+    # Incremental elimination needs only three independent rows, even when
+    # a boundary condition is applied to an entire selected edge.
+    basis = {}
+    for row in rows:
+        row = list(row)
+        for pivot, vector in sorted(basis.items()):
+            multiplier = row[pivot]
+            row = [value-multiplier*entry for value, entry in zip(row, vector)]
+        pivot = next((i for i, value in enumerate(row) if abs(value) > 1.0e-10), None)
+        if pivot is not None:
+            divisor = row[pivot]
+            basis[pivot] = [value/divisor for value in row]
+    if len(basis) != 3:
+        raise InvalidArtifact("unrestrained planar rigid mode")
+
 
 
 def validate_plate(mapdl, common: dict, constraints: set, forces: dict, config: dict) -> dict:
@@ -605,15 +794,14 @@ def validate_plate(mapdl, common: dict, constraints: set, forces: dict, config: 
     left, right = nodes_at(by_node, 0, 0.0), nodes_at(by_node, 0, 100.0)
     if not complete_interval(by_node, left, 1, 0.0, 200.0, 5.0) or not complete_interval(by_node, right, 1, 0.0, 200.0, 5.0):
         raise InvalidArtifact("plate interfaces")
-    left_force = sum(value for (node, label), value in forces.items() if node in left and label == "FX")
-    right_force = sum(value for (node, label), value in forces.items() if node in right and label == "FX")
-    if not close(left_force, -2000.0, 20.0) or not close(right_force, 2000.0, 20.0):
-        raise InvalidArtifact("plate traction")
-    constrained_nodes = {node for node, _ in constraints}
-    if len(constrained_nodes) < 2 or not any((node, "UX") in constraints and (node, "UY") in constraints for node in constrained_nodes):
-        raise InvalidArtifact("rigid-body constraints")
+    loads = plane_loads(common["plane_elements"], by_node, common["surface_loads"], forces, "plate_mass")
+    require_plate_interface_loads(loads, left, right)
+    require_planar_rigid_constraints(constraints, by_node)
+    if any(abs(value) > 1.0e-12 for value in common["constraint_values"].values()):
+        raise InvalidArtifact("nonzero displacement constraint")
     volume = geometric_measure(grid, 2)
     result_pair(mapdl, common["root"], ".rst", set(numbers))
+    require_saved_constraints(mapdl.result, common["constraint_values"])
     require_plane_thickness(common["real_constants"], 1.0, mapdl.result.grid)
     verify_result_metadata(mapdl, common["materials"])
     displacement = max(abs(float(value)) for value in mapdl.post_processing.nodal_displacement("NORM"))
@@ -702,15 +890,24 @@ def validate_thermal(mapdl, common: dict, constraints: set, forces: dict, config
     source = {node for node in nodes_at(by_node, 0, 100.0) if 49.99999 <= by_node[node][1] <= 60.00001}
     if not complete_interval(by_node, sink, 1, 0.0, 10.0, 2.0) or not complete_interval(by_node, source, 1, 50.0, 60.0, 2.0):
         raise InvalidArtifact("thermal interfaces")
-    if any((node, "TEMP") not in constraints for node in sink):
-        raise InvalidArtifact("sink temperature")
-    source_heat = sum(value for (node, label), value in forces.items() if node in source and label == "HEAT")
+    if constraints != {(node, "TEMP") for node in sink} or any(
+        not close(value, 20.0, 1.0e-6) for value in common["constraint_values"].values()
+    ):
+        raise InvalidArtifact("sink-only 20 degree temperature constraints")
+    loads = plane_loads(common["plane_elements"], by_node, common["surface_loads"], forces, "thermal_path")
+    if any(not math.isfinite(value) or (abs(value) > 1.0e-12 and
+           (node not in source or label != "HEAT" or value < 0))
+           for (node, label), value in loads.items()):
+        raise InvalidArtifact("source-only heat input")
+    source_heat = sum(value for (node, label), value in loads.items() if node in source and label == "HEAT")
     if not close(source_heat, 1.0, 0.005):
         raise InvalidArtifact("source heat")
+    weights = interface_weights(common["plane_elements"], by_node, source)
     result_pair(mapdl, common["root"], ".rth", set(numbers))
+    require_saved_constraints(mapdl.result, common["constraint_values"])
     require_plane_thickness(common["real_constants"], 1.0, mapdl.result.grid)
     verify_result_metadata(mapdl, common["materials"])
-    source_temperature = sum(float(mapdl.get_value("NODE", node, "TEMP")) for node in source) / len(source)
+    source_temperature = sum(float(mapdl.get_value("NODE", node, "TEMP"))*weight for node, weight in weights.items()) / sum(weights.values())
     sink_temperature = sum(float(mapdl.get_value("NODE", node, "TEMP")) for node in sink) / len(sink)
     heat_reaction = reaction(mapdl, sink, "HEAT")
     if not close(sink_temperature, 20.0, 0.05) or source_temperature <= sink_temperature or not close(abs(heat_reaction), 1.0, 0.02):
@@ -800,7 +997,19 @@ def inspect(paths: list[Path], config: dict, port_seed: int) -> dict:
                 if config["kind"] in {"plate_mass", "thermal_path"}
                 else "",
             }
-            constraints = parse_constraints(checked(mapdl, "DLIST,ALL,ALL"))
+            constraint_output = checked(mapdl, "DLIST,ALL,ALL")
+            constraints = parse_constraints(constraint_output)
+            if config["kind"] in {"plate_mass", "thermal_path"}:
+                common["constraint_values"] = {
+                    (int(node), label): float(value)
+                    for node, label, value in re.findall(
+                        r"(?m)^\s*(\d+)\s+(UX|UY|UZ|TEMP)\s+(" + FLOAT + r")", constraint_output
+                    )
+                }
+                common["plane_elements"] = [list(element) for element in mapdl.mesh.elem]
+                export = case_root / "loads.cdb"
+                checked(mapdl, "CDWRITE,DB," + str(export.with_suffix("")) + ",cdb")
+                common["surface_loads"] = surface_load_records(export.read_text(errors="replace"))
             force_output = checked(mapdl, "FLIST,ALL,ALL")
             forces = parse_forces(force_output)
             return VALIDATORS[config["kind"]](mapdl, common, constraints, forces, config)

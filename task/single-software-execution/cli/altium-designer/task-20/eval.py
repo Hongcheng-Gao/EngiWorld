@@ -364,7 +364,9 @@ def _route_geometry_valid(data: bytes) -> bool:
     tracks = []
     for offset in range(0, len(data), 54):
         record = data[offset:offset + 54]
-        if record[5] != 57:
+        # Layer byte 57 is Mechanical 1 and 72 is Mechanical 32 (the task's MECHANICAL32,
+        # Route Tool Path); accept the route on either.
+        if record[5] not in (57, 72):
             continue
         x1, y1, x2, y2, width = struct.unpack_from("<iiiii", record, 18)
         if width == 100000 and (x1 != x2 or y1 != y2):

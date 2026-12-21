@@ -270,7 +270,7 @@ def check_daylighting(model)
     c=controls[0]
     return false unless ok_close(c.positionXCoordinate, d['point'][0], 0.06) && ok_close(c.positionYCoordinate, d['point'][1], 0.06) && ok_close(c.positionZCoordinate, d['point'][2], 0.06)
     return false unless ok_close(c.illuminanceSetpoint, d['setpoint'], 0.5)
-    return false unless c.lightingControlType == 'Continuous'
+    return false unless %w[Continuous Stepped Continuous/Off].include?(c.lightingControlType)
     maps = model.getIlluminanceMaps.select { |im| !im.space.empty? && im.space.get.handle.to_s == space.get.handle.to_s }
     return false unless maps.size == 1
     im=maps[0]

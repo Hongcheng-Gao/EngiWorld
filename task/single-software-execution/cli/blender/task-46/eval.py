@@ -77,6 +77,8 @@ def _run_via_blender(blend_path: str) -> bool:
             BLENDER_PATH,
             "--background",
             "--factory-startup",
+            "--python-exit-code",
+            "1",
             "--python",
             __file__,
             "--",

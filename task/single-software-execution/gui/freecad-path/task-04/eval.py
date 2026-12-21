@@ -22,7 +22,11 @@ STEP = TARGET / "rect_pocket_block.step"
 FCSTD = TARGET / "task-4.FCStd"
 NC = TARGET / "task-4.nc"
 FREECADCMD = Path("/usr/bin/freecadcmd")
-EXPECTED_STEP_SHA256 = 'bbd090016c878f5bc07cde812a2de916678cc4de782df04f5b58c8b1741e1a41'
+EXPECTED_STEP_SHA256 = 'bbd090016c878f5bc07cde812a2de916678cc4de782df04f5b58c8b1741e1a41'  # published (LF) init STEP
+EXPECTED_STEP_HASHES = {
+    "ea5ce06d5cc2d0d92068e6a7a462539ef1eaec8f894ab993a5cbae81bcb0b767",  # CRLF
+    "bbd090016c878f5bc07cde812a2de916678cc4de782df04f5b58c8b1741e1a41",  # LF
+}
 EXPECTED_VERSION = ("0", "21", "2", "33771 (Git)")
 EXPECTED_COMMIT = "b9bfa5c5507506e4515816414cd27f4851d00489"
 TIMESTAMP_RE = re.compile(r"\(Output Time:[^()\r\n]*\)")
@@ -440,6 +444,43 @@ def validate_nc(path):
     return result is not None and result["tools"] == [1] and validate_pocket_motions(result["motions"], True)
 
 
+def merge_collinear_feeds(blocks):
+    """Remove redundant subdivision points only on uninterrupted same-feed G1 moves."""
+    merged = []
+    last_endpoint = run_start = last_feed = None
+    position = [None, None, None]
+    for block in blocks:
+        words = dict(block)
+        endpoint = None
+        # A rapid often sets Z and then XY in separate absolute blocks.
+        # Preserve omitted axes only across simple motion in the same frame.
+        if (len(words) == len(block) and words.get("G") in (0, 1, 2, 3)
+                and set(words) <= {"G", "X", "Y", "Z", "I", "J", "K", "R", "F"}):
+            for index, axis in enumerate("XYZ"):
+                if axis in words:
+                    position[index] = round(words[axis] * 1_000_000)
+            if None not in position:
+                endpoint = tuple(position)
+        else:
+            position = [None, None, None]
+        feed_move = (len(block) == 5 and set(words) == {"G", "X", "Y", "Z", "F"}
+                     and words["G"] == 1 and last_endpoint is not None)
+        if feed_move and run_start is not None and last_feed == words["F"]:
+            before = tuple(b - a for a, b in zip(run_start, last_endpoint))
+            after = tuple(c - b for b, c in zip(last_endpoint, endpoint))
+            collinear = all(before[i] * after[j] == before[j] * after[i]
+                            for i, j in ((0, 1), (1, 2), (2, 0)))
+            if collinear and sum(a * b for a, b in zip(before, after)) > 0:
+                merged[-1] = block
+                last_endpoint = endpoint
+                continue
+        merged.append(block)
+        run_start = last_endpoint if feed_move else None
+        last_feed = words.get("F") if feed_move else None
+        last_endpoint = endpoint
+    return tuple(merged)
+
+
 def canonical_nc(path):
     blocks = parse_nc(path)
     if blocks is None:
@@ -465,7 +506,7 @@ def canonical_nc(path):
             words.append((letter, normalized))
         if words:
             canonical.append(tuple(sorted(words, key=lambda item: (order[item[0]], item[1]))))
-    return tuple(canonical) or None
+    return merge_collinear_feeds(canonical) or None
 
 
 CHILD_SOURCE = r'''
@@ -478,7 +519,7 @@ from Path.Post.Processor import PostProcessor
 
 EXPECTED_VERSION=("0","21","2","33771 (Git)")
 EXPECTED_COMMIT="b9bfa5c5507506e4515816414cd27f4851d00489"
-EXPECTED_STEP_SHA256="ea5ce06d5cc2d0d92068e6a7a462539ef1eaec8f894ab993a5cbae81bcb0b767"
+EXPECTED_STEP_HASHES={"ea5ce06d5cc2d0d92068e6a7a462539ef1eaec8f894ab993a5cbae81bcb0b767","bbd090016c878f5bc07cde812a2de916678cc4de782df04f5b58c8b1741e1a41"}
 ENDMILL_FILE="/usr/share/freecad/Mod/Path/Tools/Bit/5mm_Endmill.fctb"
 def number(value):return float(getattr(value,"Value",value))
 def close(a,b,t=1e-6):
@@ -639,7 +680,7 @@ def export(job,path):
  PostProcessor.load("linuxcnc").export(sections[0][1],str(path),str(job.PostProcessorArgs));return path.is_file() and path.stat().st_size>700
 def validate(step_path,fcstd_path,initial,recomputed,fresh):
  if tuple(App.Version()[:4])!=EXPECTED_VERSION or App.Version()[-1]!=EXPECTED_COMMIT:return False
- if hashlib.sha256(step_path.read_bytes()).hexdigest()!=EXPECTED_STEP_SHA256:return False
+ if hashlib.sha256(step_path.read_bytes()).hexdigest() not in EXPECTED_STEP_HASHES:return False
  shape=Part.read(str(step_path));expected=expected_shape()
  if shape is None or len(shape.Solids)!=1 or not same_volume(shape,expected) or not bounds(shape,(-60,60,-40,40,0,18)) or not close(shape.Volume,157800,1e-3):return False
  doc=App.openDocument(str(fcstd_path))
@@ -715,7 +756,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="engiworld-taskv04-input-") as raw:
         frozen = Path(raw)
         step, fcstd, nc = frozen / STEP.name, frozen / FCSTD.name, frozen / NC.name
-        if not freeze_file(STEP, step, 1_000, 10_000_000) or sha256(step) != EXPECTED_STEP_SHA256:
+        if not freeze_file(STEP, step, 1_000, 10_000_000) or sha256(step) not in EXPECTED_STEP_HASHES:
             return fail("invalid init STEP")
         if not freeze_file(FCSTD, fcstd, 8_000, 20_000_000) or not validate_archive(fcstd):
             return fail("invalid answer FCStd archive")

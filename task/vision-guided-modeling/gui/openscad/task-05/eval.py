@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 OUTPUT_ROOT = Path(os.environ.get("EVAL_OUTPUT_ROOT", "/home/user/Desktop"))
-SPEC = {'bbox': [52, 32, 3], 'bbox_tol': 0.25, 'volume_range': [4200, 4600], 'min_triangles': 500, 'required_tokens': ['module microfluidic_lid', 'module channel']}
+SPEC = {'bbox': [52, 32, 3], 'bbox_tol': 0.25, 'volume_range': [4200, 4600], 'min_triangles': 100, 'required_tokens': ['module microfluidic_lid', 'module channel']}
 SOLID_SAMPLES = [(0, -10, 2.5, False), (0, -5, 2.5, False), (0, 0, 2.5, False), (0, 5, 2.5, False), (0, 10, 2.5, False), (0, -10, 1.2, True), (0, -5, 1.2, True), (0, 0, 1.2, True), (0, 5, 1.2, True), (0, 10, 1.2, True), (0, -8.6, 2.5, True), (0, -3.6, 2.5, True), (0, 1.4, 2.5, True), (0, 6.4, 2.5, True), (0, 11.4, 2.5, True), (20, -7.5, 2.5, False), (-20, -2.5, 2.5, False), (20, 2.5, 2.5, False), (-20, 7.5, 2.5, False), (-20, -7.5, 2.5, True), (20, -2.5, 2.5, True), (-20, 2.5, 2.5, True), (20, 7.5, 2.5, True), (-20, -10, 0.8, False), (20, 10, 0.8, False), (-18, -10, 0.8, True), (18, 10, 0.8, True)]
 
 

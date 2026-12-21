@@ -655,6 +655,84 @@ def finite_cylinder(start, end, radius):
     return Part.makeCylinder(float(radius), direction.Length, a, direction)
 
 
+# OCCT 7.8 drops material in some booleans: a probe face coplanar with a solid
+# face can give an empty common, and so can a compound of touching solids.
+# _common retries with a 1e-5 mm fuzzy value and, when each side's solids are
+# pairwise non-overlapping (so the split is exact), intersects solid by solid.
+_FUZZY = 1e-5
+_DISJOINT = {}
+
+
+def _volume(shape):
+    try:
+        return 0.0 if shape.isNull() else float(shape.Volume)
+    except Exception:
+        return 0.0
+
+
+def _common_one(shape, other):
+    result = shape.common(other)
+    if _volume(result) <= 1e-9 and not shape.isNull() and not other.isNull():
+        try:
+            retry = shape.common(other, _FUZZY)
+            if _volume(retry) > _volume(result):
+                return retry
+        except Exception:
+            pass
+    return result
+
+
+def _parts(shape):
+    solids = [] if shape.isNull() else list(shape.Solids)
+    return solids if len(solids) > 1 else [shape]
+
+
+def _disjoint(shape, solids):
+    key = shape.hashCode()
+    cached = _DISJOINT.get(key)
+    if cached is not None and cached[0] is shape:
+        return cached[1]
+    ok = True
+    for i, a in enumerate(solids):
+        for b in solids[i + 1:]:
+            if a.BoundBox.intersect(b.BoundBox) and _volume(_common_one(a, b)) > 1e-6:
+                ok = False
+                break
+        if not ok:
+            break
+    _DISJOINT[key] = (shape, ok)
+    return ok
+
+
+def _common(shape, other):
+    direct = _common_one(shape, other)
+    left, right = _parts(shape), _parts(other)
+    if len(left) == 1 and len(right) == 1:
+        return direct
+    if not _disjoint(shape, left) or not _disjoint(other, right):
+        return direct
+    pieces = []
+    for a in left:
+        for b in right:
+            if not a.BoundBox.intersect(b.BoundBox):
+                continue
+            piece = _common_one(a, b)
+            if _volume(piece) > 1e-12:
+                pieces.extend(piece.Solids or [piece])
+    split = Part.makeCompound(pieces)
+    return split if _volume(split) > _volume(direct) + 1e-9 else direct
+
+
+def _dist(shape, other):
+    try:
+        return shape.distToShape(other)
+    except Exception:
+        solids = [] if shape.isNull() else list(shape.Solids)
+        if not solids:
+            return (float("inf"), [], [])
+        return min((solid.distToShape(other) for solid in solids), key=lambda value: value[0])
+
+
 def compound(shapes):
     useful = [shape for shape in shapes if not shape.isNull() and float(shape.Volume) > 0.000001]
     return Part.makeCompound(useful) if useful else Part.Shape()
@@ -662,7 +740,7 @@ def compound(shapes):
 
 def overlap_ratio(actual, ideal):
     volume = float(ideal.Volume)
-    return float(actual.common(ideal).Volume) / volume if volume > 0 else 0.0
+    return float(_common(actual, ideal).Volume) / volume if volume > 0 else 0.0
 
 
 def ideal_board(contract):
@@ -750,7 +828,7 @@ def select_role_group(solids, used, ideal, maximum_error):
             actual[position] <= expected[position] + maximum_error
             for position in (3, 4, 5)
         )
-        if contained and float(solid.common(ideal).Volume) > 0.001:
+        if contained and float(_common(solid, ideal).Volume) > 0.001:
             matches.append((index, solid))
     if not matches:
         return [], None
@@ -866,10 +944,10 @@ def structure_measurements(contract, carrier, carrier_solids):
                 ),
             )
             probe = probe.cut(bore)
-        covered = float(carrier.common(probe).Volume)
-        material = carrier.common(probe)
+        covered = float(_common(carrier, probe).Volume)
+        material = _common(carrier, probe)
         component_overlaps = [
-            (float(solid.common(probe).Volume), index)
+            (float(_common(solid, probe).Volume), index)
             for index, solid in enumerate(carrier_solids)
         ]
         component_ids = [index for overlap, index in component_overlaps if overlap > 0.0001]
@@ -886,7 +964,7 @@ def structure_measurements(contract, carrier, carrier_solids):
     void_regions = {}
     for item in structure.get("required_void_regions", []):
         probe = compound([box_shape(values) for values in item["boxes_mm"]])
-        occupied = float(carrier.common(probe).Volume)
+        occupied = float(_common(carrier, probe).Volume)
         void_regions[item["id"]] = {
             "void_ratio": max(0.0, 1.0 - occupied / float(probe.Volume)),
             "carrier_intersection_mm3": occupied,
@@ -898,7 +976,7 @@ def structure_measurements(contract, carrier, carrier_solids):
             probe = probe.cut(expanded_access_shape(
                 access, "cutter_bounds_mm", float(contract["geometry_tolerance_mm"])
             ))
-        material = carrier.common(probe)
+        material = _common(carrier, probe)
         covered = float(material.Volume)
         connection_regions[item["id"]] = {
             "coverage_ratio": covered / float(probe.Volume) if float(probe.Volume) > 0 else 1.0,
@@ -917,12 +995,12 @@ def structure_measurements(contract, carrier, carrier_solids):
         lid_probe = box_shape(structure["lid_bounds_mm"])
         seam_probe = box_shape(structure["seam_bounds_mm"])
         result.update({
-            "tray_present": float(carrier.common(tray_probe).Volume) > 0.01,
-            "lid_present": float(carrier.common(lid_probe).Volume) > 0.01,
-            "seam_material_mm3": float(carrier.common(seam_probe).Volume),
+            "tray_present": float(_common(carrier, tray_probe).Volume) > 0.01,
+            "lid_present": float(_common(carrier, lid_probe).Volume) > 0.01,
+            "seam_material_mm3": float(_common(carrier, seam_probe).Volume),
             "single_solid_spans_seam": any(
-                float(solid.common(tray_probe).Volume) > 0.01
-                and float(solid.common(lid_probe).Volume) > 0.01
+                float(_common(solid, tray_probe).Volume) > 0.01
+                and float(_common(solid, lid_probe).Volume) > 0.01
                 for solid in carrier_solids
             ),
         })
@@ -941,18 +1019,18 @@ def clearance_measurements(contract, carrier):
             box_shape([board[0], board[1] - distance, board[2], board[3], board[1], board[5]]),
             box_shape([board[0], board[4], board[2], board[3], board[4] + distance, board[5]]),
         ]
-        intrusion = max(float(carrier.common(probe).Volume) for probe in side_probes)
+        intrusion = max(float(_common(carrier, probe).Volume) for probe in side_probes)
         minimum_side = distance if intrusion <= float(contract["volume_tolerance_mm3"]) else 0.0
 
     top_clearances = {}
     for item in contract.get("top_clearance_regions", []):
         probe = z_cylinder(item["bounds_mm"]) if item["shape"] == "cylinder" else box_shape(item["bounds_mm"])
-        intersection = float(carrier.common(probe).Volume)
+        intersection = float(_common(carrier, probe).Volume)
         required = float(item["minimum_clearance_mm"])
         search_bounds = list(item["bounds_mm"])
         search_bounds[5] = float(item["search_z_max_mm"])
         search = z_cylinder(search_bounds) if item["shape"] == "cylinder" else box_shape(search_bounds)
-        covering = carrier.common(search)
+        covering = _common(carrier, search)
         clearance = (
             max(0.0, float(covering.BoundBox.ZMin) - float(search_bounds[2]))
             if not covering.isNull() else 1e9
@@ -975,7 +1053,7 @@ def critical_measurement(critical, contract, carrier, carrier_solids, component_
         return {"kind": "none"}
     if kind == "creepage_web":
         probe = box_shape(critical["probe_bounds_mm"])
-        material = carrier.common(probe)
+        material = _common(carrier, probe)
         return {
             "kind": kind,
             "length_mm": float(material.BoundBox.XLength) if not material.isNull() else 0.0,
@@ -987,13 +1065,13 @@ def critical_measurement(critical, contract, carrier, carrier_solids, component_
         for ref in critical["refs"]:
             item = next(value for value in contract["accesses"] if value["ref"] == ref)
             probe = access_shape(item, "projected_bounds_mm")
-            intersection = float(carrier.common(probe).Volume)
+            intersection = float(_common(carrier, probe).Volume)
             values[ref] = {
                 "carrier_intersection_mm3": intersection,
                 "open_area_ratio": max(0.0, 1.0 - intersection / float(probe.Volume)),
             }
         gap_probe = box_shape(critical["minimum_gap_probe_bounds_mm"])
-        gap_material = carrier.common(gap_probe)
+        gap_material = _common(carrier, gap_probe)
         gap_connected = len([solid for solid in gap_material.Solids if solid.Volume > 0.0001]) == 1
         coverage = float(gap_material.Volume) / float(gap_probe.Volume)
         lid_region = next(item for item in contract["structure"]["required_material_regions"] if item["id"] == "lid")
@@ -1005,14 +1083,14 @@ def critical_measurement(critical, contract, carrier, carrier_solids, component_
             item = next(value for value in contract["accesses"] if value["ref"] == ref)
             seed = access_shape(item, "projected_bounds_mm").common(lid_probe)
             ranked = sorted(
-                ((float(void.common(seed).Volume), index, void) for index, void in enumerate(void_solids)),
+                ((float(_common(void, seed).Volume), index, void) for index, void in enumerate(void_solids)),
                 reverse=True,
                 key=lambda row: row[0],
             )
             opening_solids.append(ranked[0] if ranked and ranked[0][0] > 0.001 else (0.0, -1, Part.Shape()))
         distinct_voids = len({item[1] for item in opening_solids}) == len(critical["refs"]) and all(item[1] >= 0 for item in opening_solids)
         opening_gap = (
-            min(float(a[2].distToShape(b[2])[0]) for index, a in enumerate(opening_solids) for b in opening_solids[index + 1:])
+            min(float(_dist(a[2], b[2])[0]) for index, a in enumerate(opening_solids) for b in opening_solids[index + 1:])
             if distinct_voids else 0.0
         )
         return {
@@ -1025,7 +1103,7 @@ def critical_measurement(critical, contract, carrier, carrier_solids, component_
         }
     if kind in {"reserved_volume", "fuse_keepout", "component_radial_keepout", "radial_cavity_clearance"}:
         probe = z_cylinder(critical["bounds_mm"])
-        intersection = float(carrier.common(probe).Volume)
+        intersection = float(_common(carrier, probe).Volume)
         result = {
             "kind": kind,
             "carrier_intersection_mm3": intersection,
@@ -1034,7 +1112,7 @@ def critical_measurement(critical, contract, carrier, carrier_solids, component_
             other_shapes = [shape for ref, shape in component_shapes.items() if ref != critical["target_ref"]]
             other = compound(other_shapes)
             result["non_target_component_intersection_mm3"] = (
-                float(other.common(probe).Volume) if not other.isNull() else 0.0
+                float(_common(other, probe).Volume) if not other.isNull() else 0.0
             )
         if kind == "radial_cavity_clearance":
             result["clearance_mm"] = (
@@ -1045,10 +1123,10 @@ def critical_measurement(critical, contract, carrier, carrier_solids, component_
         return result
     if kind == "optical_corridor":
         probe = finite_cylinder(critical["start_mm"], critical["end_mm"], critical["radius_mm"])
-        return {"kind": kind, "carrier_intersection_mm3": float(carrier.common(probe).Volume)}
+        return {"kind": kind, "carrier_intersection_mm3": float(_common(carrier, probe).Volume)}
     if kind == "thermal_contact_keepout":
         contact = box_shape(critical["contact_bounds_mm"])
-        actual = carrier.common(contact)
+        actual = _common(carrier, contact)
         keepout = z_cylinder(critical["keepout_bounds_mm"])
         gap = max(0.0, float(actual.BoundBox.ZMin) - float(critical["contact_bounds_mm"][2])) if not actual.isNull() else 1e9
         return {
@@ -1059,7 +1137,7 @@ def critical_measurement(critical, contract, carrier, carrier_solids, component_
                 solid for solid in actual.Solids if float(solid.Volume) > 0.0001
             ]) == 1,
             "contact_gap_mm": gap,
-            "keepout_carrier_intersection_mm3": float(carrier.common(keepout).Volume),
+            "keepout_carrier_intersection_mm3": float(_common(carrier, keepout).Volume),
         }
     if kind == "rf_shield":
         outer = box_shape(critical["outer_bounds_mm"])
@@ -1073,7 +1151,7 @@ def critical_measurement(critical, contract, carrier, carrier_solids, component_
             "kind": kind,
             "distinct_installed_solid": len(matches) == 1,
             "shield_coverage_ratio": overlap_ratio(actual, ideal) if len(matches) == 1 else 0.0,
-            "shield_package_overlap_mm3": float(actual.common(package).Volume) if len(matches) == 1 and not package.isNull() else 0.0,
+            "shield_package_overlap_mm3": float(_common(actual, package).Volume) if len(matches) == 1 and not package.isNull() else 0.0,
             "shield_missing_volume_mm3": float(ideal.cut(actual).Volume) if len(matches) == 1 else float(ideal.Volume),
             "shield_excess_volume_mm3": float(actual.cut(ideal).Volume) if len(matches) == 1 else 0.0,
             "shield_volume_mm3": float(actual.Volume) if len(matches) == 1 else 0.0,
@@ -1091,8 +1169,8 @@ def critical_measurement(critical, contract, carrier, carrier_solids, component_
         for ref, values in critical.get("exclude_keepouts", {}).items():
             keepout = z_cylinder(values)
             excluded[ref] = {
-                "intersection_mm3": float(keepout.common(protected).Volume),
-                "separation_mm": float(keepout.distToShape(protected)[0]),
+                "intersection_mm3": float(_common(keepout, protected).Volume),
+                "separation_mm": float(_dist(keepout, protected)[0]),
             }
         return {
             "kind": kind,
@@ -1104,7 +1182,7 @@ def critical_measurement(critical, contract, carrier, carrier_solids, component_
         results = {}
         for item in critical["ribs"]:
             ideal = box_shape(item["bounds_mm"])
-            intersection = carrier.common(ideal)
+            intersection = _common(carrier, ideal)
             distinct = [
                 solid for solid in carrier_solids
                 if bounds_error(solid, item["bounds_mm"]) <= float(contract["geometry_tolerance_mm"])
@@ -1116,8 +1194,8 @@ def critical_measurement(critical, contract, carrier, carrier_solids, component_
                 "single_connected_material": len([
                     solid for solid in intersection.Solids if float(solid.Volume) > 0.0001
                 ]) == 1,
-                "maximum_keepout_intersection_mm3": max(float(intersection.common(shape).Volume) for shape in keepouts),
-                "minimum_keepout_separation_mm": min(float(intersection.distToShape(shape)[0]) for shape in keepouts),
+                "maximum_keepout_intersection_mm3": max(float(_common(intersection, shape).Volume) for shape in keepouts),
+                "minimum_keepout_separation_mm": min(float(_dist(intersection, shape)[0]) for shape in keepouts),
             }
         return {"kind": kind, "ribs": results}
     raise RuntimeError("unsupported critical semantic rule: " + str(kind))
@@ -1150,7 +1228,7 @@ def evaluate():
         ))
     holes = compound(hole_shapes)
     pcb_metrics["hole_intersection_mm3"] = (
-        float(board_actual.common(holes).Volume)
+        float(_common(board_actual, holes).Volume)
         if board_actual is not None and not holes.isNull() else 0.0
     )
     hole_core_shapes = []
@@ -1166,7 +1244,7 @@ def evaluate():
         ))
     hole_cores = compound(hole_core_shapes)
     pcb_metrics["hole_core_intersection_mm3"] = (
-        float(board_actual.common(hole_cores).Volume)
+        float(_common(board_actual, hole_cores).Volume)
         if board_actual is not None and not hole_cores.isNull() else 0.0
     )
 
@@ -1200,7 +1278,7 @@ def evaluate():
             outer_bounds[0], outer_bounds[1], slice_center - slice_height / 2.0,
             outer_bounds[3], outer_bounds[4], slice_center + slice_height / 2.0,
         ])
-        cross_solids = [solid for solid in carrier.common(section_slab).Solids if float(solid.Volume) > 0.0001]
+        cross_solids = [solid for solid in _common(carrier, section_slab).Solids if float(solid.Volume) > 0.0001]
     for item in mount_items:
         z1, z2 = float(item["z_min_mm"]), float(item["z_max_mm"])
         tolerance = float(contract["geometry_tolerance_mm"])
@@ -1237,7 +1315,7 @@ def evaluate():
                 ])
                 outer_excess_probe = outer_excess_probe.cut(rib_allowance)
         ranked = sorted(
-            ((float(solid.common(ring_core).Volume), index, solid) for index, solid in enumerate(cross_solids)),
+            ((float(_common(solid, ring_core).Volume), index, solid) for index, solid in enumerate(cross_solids)),
             reverse=True,
             key=lambda row: row[0],
         )
@@ -1262,9 +1340,9 @@ def evaluate():
                 FreeCAD.Vector(item["x_mm"], item["y_mm"], slice_z),
             )
             slice_core = slice_core_outer.cut(slice_core_inner)
-            slice_coverages.append(float(carrier.common(slice_core).Volume) / float(slice_core.Volume))
+            slice_coverages.append(float(_common(carrier, slice_core).Volume) / float(slice_core.Volume))
             carrier_ranked = sorted(
-                ((float(solid.common(slice_core).Volume), index) for index, solid in enumerate(carrier_solids)),
+                ((float(_common(solid, slice_core).Volume), index) for index, solid in enumerate(carrier_solids)),
                 reverse=True, key=lambda row: row[0],
             )
             slice_component_ids.append(
@@ -1275,9 +1353,9 @@ def evaluate():
                 contract["carrier_bounds_mm"][0], contract["carrier_bounds_mm"][1], slice_z,
                 contract["carrier_bounds_mm"][3], contract["carrier_bounds_mm"][4], slice_z + slice_height,
             ])
-            slice_solids = [solid for solid in carrier.common(slab).Solids if float(solid.Volume) > 0.0001]
+            slice_solids = [solid for solid in _common(carrier, slab).Solids if float(solid.Volume) > 0.0001]
             slice_ranked = sorted(
-                ((float(solid.common(slice_core).Volume), solid) for solid in slice_solids),
+                ((float(_common(solid, slice_core).Volume), solid) for solid in slice_solids),
                 reverse=True, key=lambda row: row[0],
             )
             actual = slice_ranked[0][1] if slice_ranked and slice_ranked[0][0] > 0.0001 else Part.Shape()
@@ -1304,7 +1382,7 @@ def evaluate():
                 FreeCAD.Vector(item["x_mm"], item["y_mm"], slice_z),
             )
             void_ranked = sorted(
-                ((float(solid.common(axis_probe).Volume), solid) for solid in bore_void.Solids),
+                ((float(_common(solid, axis_probe).Volume), solid) for solid in bore_void.Solids),
                 reverse=True, key=lambda row: row[0],
             )
             actual_bore = void_ranked[0][1] if void_ranked and void_ranked[0][0] > 0.0001 else Part.Shape()
@@ -1322,16 +1400,16 @@ def evaluate():
             else:
                 bore_axis_errors.append(1e9)
                 bore_diameter_errors.append(1e9)
-        full_height_core_covered = float(carrier.common(ring_core).Volume)
+        full_height_core_covered = float(_common(carrier, ring_core).Volume)
         standoffs[item["ref"]] = {
             "cross_section_component_id": matched[1],
             "core_slice_minimum_coverage_ratio": min(slice_coverages),
             "full_height_core_coverage_ratio": full_height_core_covered / float(ring_core.Volume),
             "full_height_core_missing_volume_mm3": max(0.0, float(ring_core.Volume) - full_height_core_covered),
             "core_single_connected": len(set(slice_component_ids)) == 1 and slice_component_ids[0] >= 0,
-            "bore_core_intersection_mm3": float(carrier.common(bore_core).Volume),
-            "bore_cutter_core_intersection_mm3": float(carrier.common(bore_cutter_core).Volume),
-            "outer_dilated_intersection_mm3": float(carrier.common(outer_excess_probe).Volume),
+            "bore_core_intersection_mm3": float(_common(carrier, bore_core).Volume),
+            "bore_cutter_core_intersection_mm3": float(_common(carrier, bore_cutter_core).Volume),
+            "outer_dilated_intersection_mm3": float(_common(carrier, outer_excess_probe).Volume),
             "outer_diameter_error_mm": max(diameter_errors),
             "axis_error_mm": max(axis_errors),
             "bore_diameter_error_mm": max(bore_diameter_errors),
@@ -1341,11 +1419,11 @@ def evaluate():
     accesses = {}
     for item in contract.get("accesses", []):
         path = access_shape(item, "path_bounds_mm")
-        intersection = float(carrier.common(path).Volume)
+        intersection = float(_common(carrier, path).Volume)
         guard_shapes = access_guard_regions(item, contract)
         guard_metrics = {}
         for region_id, guard in guard_shapes.items():
-            material = carrier.common(guard)
+            material = _common(carrier, guard)
             covered = float(material.Volume)
             guard_metrics[region_id] = {
                 "coverage_ratio": covered / float(guard.Volume),
@@ -1361,7 +1439,7 @@ def evaluate():
 
     side_clearance, top_clearance, top_clearances = clearance_measurements(contract, carrier)
     physical_roles = ([board_actual] if board_actual is not None else []) + list(component_shapes.values())
-    interference = sum(float(carrier.common(shape).Volume) for shape in physical_roles)
+    interference = sum(float(_common(carrier, shape).Volume) for shape in physical_roles)
     critical_rules = [
         critical_measurement(rule, contract, carrier, carrier_solids, component_shapes)
         for rule in contract.get("critical_rules", [])

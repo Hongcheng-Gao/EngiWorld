@@ -226,6 +226,7 @@ def parse_ifc(path: Path, label: str, errors: List[str]) -> Dict[str, Any]:
         return info
 
     info["parsed_with_ifcopenshell"] = True
+    info["model"] = model
     info["schema"] = str(getattr(model, "schema", ""))
     root_ids: List[str] = []
     names: Dict[str, List[str]] = {}
@@ -424,6 +425,40 @@ def step_product_geometry(graph: Dict[int, Dict[str, Any]], product_ref: int) ->
     }
 
 
+def faceted_product_geometry(model, product_ref: int):
+    """Measure a closed faceted body in model-world coordinates and SI units."""
+    if model is None:
+        return None
+    from collections import Counter
+    try:
+        import ifcopenshell.geom
+        import ifcopenshell.util.shape as shape
+    except ImportError:
+        return None
+
+    product = model.by_id(product_ref)
+    if not product.Representation or not product.ObjectPlacement:
+        return None
+    bodies = [r for r in product.Representation.Representations if r.RepresentationIdentifier == "Body"]
+    if len(bodies) != 1 or not bodies[0].Items or not all(item.is_a("IfcFacetedBrep") for item in bodies[0].Items):
+        return None
+    settings = ifcopenshell.geom.settings()
+    settings.set("use-world-coords", True)
+    try:
+        element = ifcopenshell.geom.create_shape(settings, product)
+        mesh = element.geometry
+        # An open skin can have the right footprint and box without enclosing a solid.
+        edges = Counter(tuple(sorted(edge)) for a, b, c in shape.get_faces(mesh)
+                        for edge in ((a, b), (b, c), (c, a)))
+        if not edges or any(count != 2 for count in edges.values()) or shape.get_volume(mesh) <= 0:
+            return None
+        lower, upper = shape.get_bbox(shape.get_vertices(mesh))
+        return {"placement_ref": product.ObjectPlacement.id(), "representation_ref": product.Representation.id(),
+                "area_m2": shape.get_footprint_area(mesh), "bbox_m": [*lower.tolist(), *upper.tolist()]}
+    except (RuntimeError, ValueError, ImportError):
+        return None
+
+
 def bbox_overlap_area(first: List[float], second: List[float]) -> float:
     overlap_x = max(0.0, min(first[3], second[3]) - max(first[0], second[0]))
     overlap_y = max(0.0, min(first[4], second[4]) - max(first[1], second[1]))
@@ -457,6 +492,8 @@ def check_ifc_geometry_topology(stage1_info: Dict[str, Any], errors: List[str]) 
     representation_refs: List[int] = []
     for ref in product_refs:
         geometry = step_product_geometry(graph, ref)
+        if geometry is None:
+            geometry = faceted_product_geometry(stage1_info.get("model"), ref)
         if geometry is None or geometry["area_m2"] <= 0:
             errors.append(f"stage1.ifc:missing_or_invalid_product_geometry:{step_entity_name(graph, ref) or ref}")
             continue

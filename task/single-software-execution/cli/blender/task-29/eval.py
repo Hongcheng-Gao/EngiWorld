@@ -157,6 +157,7 @@ def _run_via_blender(blend_path):
             "import importlib.util, json\n"
             f"spec = importlib.util.spec_from_file_location('eval_mod', {str(Path(__file__).resolve())!r})\n"
             "mod = importlib.util.module_from_spec(spec)\n"
+            "import sys; sys.modules['eval_mod'] = mod\n"
             "spec.loader.exec_module(mod)\n"
             f"card = mod._run_eval({str(blend_path)!r})\n"
             f"Path = __import__('pathlib').Path\n"
@@ -165,7 +166,7 @@ def _run_via_blender(blend_path):
             encoding="utf-8",
         )
         proc = subprocess.run(
-            [BLENDER, "--background", "--factory-startup", "--python", str(runner)],
+            [BLENDER, "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(runner)],
             capture_output=True,
             text=True,
             encoding="utf-8",

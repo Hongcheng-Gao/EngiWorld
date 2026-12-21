@@ -10,8 +10,8 @@ import sys
 from pathlib import Path
 
 # Standalone hidden spec. This task does not import a shared evaluator.
-TASK_SPEC = {'task_id': 'c-cae-commercial-open-choice-task-07-windows', 'open_choice_id': 'cae-open-choice-007', 'source_task': 'task/task-c/abaqus/task-07', 'original_software': 'abaqus', 'alternative_software': 'ansys', 'distractor_software': 'autocad', 'interface': 'cli', 'domain': 'shaft_torsion_a', 'analysis_kind': 'static_structural', 'metrics': ['twist_angle', 'max_stress'], 'expected_result_fields': ['U', 'S'], 'require_metrics_json': True, 'visible_goal': 'Analyze a circular shaft under applied torque; report twist angle and maximum shear or equivalent stress.', 'selection_reason': 'Torsion of a solid shaft is a standard structural workflow in both tools.', 'artifact_hint': {'ground_truth_files': ['Job-Torsion-A.cae', 'Job-Torsion-A.odb'], 'abaqus_stems': ['Job-Torsion-A'], 'ansys_db_files': [], 'ansys_result_files': []}, 'span_hint': {'x': 10.0, 'y': 80.0, 'z': 10.0}, 'bounds_hint': None}
-MODEL_RULES = {'metrics': {'twist_angle': ('abs', 1e-5, 0.01), 'max_stress': ('abs', 0.1, 100.0)}, 'bounds': {'x': [-5.0, 5.0], 'y': [0.0, 80.0], 'z': [-5.0, 5.0]}, 'solid_cylinder': {'axis': 'y', 'center': [0.0, 0.0], 'radius': 5.0, 'min_nodes': 6}, 'abaqus_elements_any': ['C3D'], 'abaqus_repo_types': {'loads': ['MOMENT'], 'constraints': ['COUPLING']}, 'abaqus_material': {'elastic': [[210000.0, 0.3]]}, 'abaqus_step_types': ['STATICSTEP'], 'ansys_elements_any': ['SOLID185', 'SOLID186', 'SOLID187'], 'ansys_material_numbers': [210000.0, 0.3], 'ansys_load_tokens_any': ['MY']}
+TASK_SPEC = {'task_id': 'c-cae-commercial-open-choice-task-07-windows', 'open_choice_id': 'cae-open-choice-007', 'source_task': 'task/task-c/abaqus/task-07', 'original_software': 'abaqus', 'alternative_software': 'ansys', 'distractor_software': 'autocad', 'interface': 'cli', 'domain': 'shaft_torsion_a', 'analysis_kind': 'static_structural', 'metrics': ['twist_angle_rad', 'max_mises_mpa'], 'expected_result_fields': ['U', 'S'], 'require_metrics_json': True, 'visible_goal': 'Analyze a circular shaft under applied torque; report twist angle and maximum shear or equivalent stress.', 'selection_reason': 'Torsion of a solid shaft is a standard structural workflow in both tools.', 'artifact_hint': {'ground_truth_files': ['Job-Torsion-A.cae', 'Job-Torsion-A.odb'], 'abaqus_stems': ['Job-Torsion-A'], 'ansys_db_files': [], 'ansys_result_files': []}, 'span_hint': {'x': 10.0, 'y': 80.0, 'z': 10.0}, 'bounds_hint': None}
+MODEL_RULES = {'metrics': {'twist_angle_rad': ('abs', 1e-5, 0.01), 'max_mises_mpa': ('abs', 0.1, 100.0)}, 'bounds': {'x': [-5.0, 5.0], 'y': [0.0, 80.0], 'z': [-5.0, 5.0]}, 'solid_cylinder': {'axis': 'y', 'center': [0.0, 0.0], 'radius': 5.0, 'min_nodes': 6}, 'abaqus_elements_any': ['C3D'], 'abaqus_repo_types': {'loads': ['MOMENT'], 'constraints': ['COUPLING']}, 'abaqus_material': {'elastic': [[210000.0, 0.3]]}, 'abaqus_step_types': ['STATICSTEP'], 'ansys_elements_any': ['SOLID185', 'SOLID186', 'SOLID187'], 'ansys_material_numbers': [210000.0, 0.3], 'ansys_load_tokens_any': ['MY']}
 DESKTOP_CANDIDATES = [
     Path(os.environ.get('USERPROFILE', r'C:\Users\user')) / 'Desktop',
     Path(r'C:\Users\user\Desktop'),
@@ -65,7 +65,10 @@ def has_solver_artifact(root):
 
 
 def finite_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def metric_value_is_valid(name, value):
@@ -85,34 +88,35 @@ def metric_value_is_valid(name, value):
     return float(lower) <= checked <= float(upper)
 
 
-def check_cli_metrics_json(root):
-    if not TASK_SPEC.get('require_metrics_json'):
-        return True
-    path = root / 'metrics.json'
-    if not is_nonempty(path):
-        log('metrics.json missing for CLI task')
-        return False
+def unique_json_keys(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('duplicate JSON field')
+    return fields
+
+
+def read_cli_metrics(root):
     try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except Exception as exc:
-        log('metrics.json is not valid JSON: %s' % exc)
-        return False
-    if not isinstance(data, dict):
-        log('metrics.json must contain an object')
-        return False
-    normalized = {str(k).lower(): v for k, v in data.items()}
-    missing = [m for m in TASK_SPEC.get('metrics', []) if m.lower() not in normalized]
-    if missing:
-        log('metrics.json missing fields: %s' % missing)
-        return False
-    invalid = [m for m in TASK_SPEC.get('metrics', []) if not metric_value_is_valid(m, normalized[m.lower()])]
-    if invalid:
-        log('metrics.json contains invalid or implausible values: %s' % invalid)
-        return False
-    if 'first_frequency' in normalized and 'frequency_list' in normalized:
-        frequencies = normalized['frequency_list']
-        if not math.isclose(float(normalized['first_frequency']), float(frequencies[0]), rel_tol=0.02, abs_tol=1.0e-8):
-            log('first_frequency does not match frequency_list[0]')
+        data = json.loads((root / 'metrics.json').read_text(encoding='utf-8-sig'),
+                          object_pairs_hook=unique_json_keys)
+    except (OSError, UnicodeError, ValueError) as exc:
+        log('cannot read metrics.json: %s' % exc)
+        return None
+    if not isinstance(data, dict) or set(data) != set(TASK_SPEC['metrics']):
+        log('metrics.json must contain exactly twist_angle_rad and max_mises_mpa')
+        return None
+    if not all(metric_value_is_valid(name, value) for name, value in data.items()):
+        log('metrics.json contains an invalid numeric value')
+        return None
+    return data
+
+
+def metrics_match(reported, solved):
+    for name in TASK_SPEC['metrics']:
+        value = solved.get(name)
+        log('%s reported=%r solver=%r' % (name, reported[name], value))
+        if not finite_number(value) or abs(reported[name] - value) > 0.01 * abs(value):
+            log('%s differs from the final solver result by more than 1%%' % name)
             return False
     return True
 
@@ -145,7 +149,7 @@ def find_ansys_artifacts(root):
     return None
 
 
-def run_abaqus_checker(root, cae_path, odb_path):
+def run_abaqus_checker(root, cae_path, odb_path, reported):
     checker = root / '__open_choice_abaqus_checker.py'
     result = root / '__open_choice_abaqus_result.txt'
     checker_source = r'''
@@ -154,16 +158,18 @@ from __future__ import annotations
 import math
 import os
 import traceback
+import json
 from abaqus import *
 from abaqusConstants import *
 from caeModules import *
-from odbAccess import openOdb
+from odbAccess import HistoryPoint, openOdb
 
 SPEC = __SPEC__
 RULES = __RULES__
 CAE_PATH = __CAE_PATH__
 ODB_PATH = __ODB_PATH__
 RESULT_PATH = __RESULT_PATH__
+SOLVED = {}
 DETAILS = []
 
 def log(msg):
@@ -538,7 +544,7 @@ def field_has_numeric_data(field):
             return False
         for i in range(count):
             v = values[i]
-            data = getattr(v, 'data', None)
+            data = v.dataDouble if v.precision == DOUBLE_PRECISION else v.data
             if data is None:
                 continue
             values_to_check = flatten_numbers(data)
@@ -586,30 +592,69 @@ def check_cae():
         and check_abaqus_boundary_loads(model)
     )
 
+def free_end_twist(assembly, step, frame):
+    # Reference point and regular mesh labels can overlap. Keep the ODB instance
+    # together with the node label when matching values to the free-end center.
+    def free_end(node):
+        return all(abs(float(a) - b) <= 1e-5 for a, b in zip(node.coordinates, (0., 80., 0.)))
+
+    def rotation(value):
+        data = value.dataDouble if value.precision == DOUBLE_PRECISION else value.data
+        return float(data[1])
+
+    candidates = {}
+    for owner in [assembly] + list(assembly.instances.values()):
+        name = None if owner is assembly else owner.name
+        for node in owner.nodes:
+            if free_end(node):
+                candidates[(name, node.label)] = node
+    rotations = frame.fieldOutputs['UR'] if 'UR' in frame.fieldOutputs.keys() else None
+    if rotations is not None:
+        if 'RP-1' in assembly.nodeSets.keys():
+            values = rotations.getSubset(region=assembly.nodeSets['RP-1']).values
+        else:
+            values = rotations.values
+        matches = [rotation(v) for v in values
+                   if (getattr(v.instance, 'name', None), v.nodeLabel) in candidates]
+        if len(matches) == 1:
+            return matches[0]
+    history = []
+    for node in candidates.values():
+        try:
+            region = step.getHistoryRegion(point=HistoryPoint(node=node))
+            time, value = region.historyOutputs['UR2'].data[-1]
+            if math.isclose(float(time), float(frame.frameValue), rel_tol=1e-8, abs_tol=1e-12):
+                history.append(float(value))
+        except Exception:
+            continue
+    if len(history) != 1:
+        raise ValueError('cannot identify a unique final free-end reference-point UR2')
+    return history[0]
+
+
+def torsion_metrics(assembly, step, frame):
+    shafts = [inst for inst in assembly.instances.values()
+              if any(str(e.type).upper().startswith('C3D') for e in inst.elements)
+              and check_geometry_bbox(bbox(collect_xyz(inst.nodes)))]
+    if len(shafts) != 1:
+        raise ValueError('cannot identify the shaft solid in the ODB')
+    stresses = frame.fieldOutputs['S'].getSubset(region=shafts[0], position=INTEGRATION_POINT)
+    mises = stresses.getScalarField(invariant=MISES)
+    peak = max(float(v.dataDouble if v.precision == DOUBLE_PRECISION else v.data)
+               for v in mises.values)
+    return {'twist_angle_rad': free_end_twist(assembly, step, frame), 'max_mises_mpa': peak}
+
+
 def check_odb():
     odb = None
     try:
         odb = openOdb(path=ODB_PATH, readOnly=True)
-        if len(odb.steps.keys()) < 1:
-            log('result has no steps')
+        step = odb.steps['Step-Torque-A']
+        last_frame = step.frames[-1]
+        field_names = set(ci(name) for name in last_frame.fieldOutputs.keys())
+        if not check_abaqus_result_fields(field_names) or not check_abaqus_metrics(last_frame):
             return False
-        total_frames = 0
-        field_names = set()
-        last_frame = None
-        for sk in odb.steps.keys():
-            step = odb.steps[sk]
-            total_frames += len(step.frames)
-            if step.frames:
-                last_frame = step.frames[-1]
-                for name in last_frame.fieldOutputs.keys():
-                    field_names.add(ci(name))
-        if total_frames < 1 or last_frame is None:
-            log('result has no frames')
-            return False
-        if not check_abaqus_result_fields(field_names):
-            return False
-        if not check_abaqus_metrics(last_frame):
-            return False
+        SOLVED.update(torsion_metrics(odb.rootAssembly, step, last_frame))
         for prefix in [ci(value) for value in RULES.get('abaqus_result_prefixes', [])]:
             matching = [name for name in field_names if name.startswith(prefix)]
             if not matching:
@@ -648,7 +693,7 @@ def main():
         ok = False
     try:
         with open(RESULT_PATH, 'w') as f:
-            f.write('True\n' if ok else 'False\n')
+            json.dump({'passed': ok, 'metrics': SOLVED, 'detail': DETAILS}, f)
         with open(os.path.join(os.path.dirname(RESULT_PATH), '__open_choice_abaqus_detail.txt'), 'w') as f:
             f.write('\n'.join(DETAILS) + '\n')
     except Exception:
@@ -665,6 +710,7 @@ if __name__ == '__main__':
     checker_source = checker_source.replace('__RESULT_PATH__', repr(str(result)))
     checker.write_text(checker_source, encoding='utf-8')
     try:
+        result.unlink(missing_ok=True)
         completed = subprocess.run([ABAQUS_COMMAND, 'cae', 'noGUI=' + str(checker)], cwd=str(root), text=True, capture_output=True, timeout=900, shell=False)
         log('abaqus checker returncode=%s' % completed.returncode)
         if completed.stdout:
@@ -675,7 +721,10 @@ if __name__ == '__main__':
         log('abaqus checker failed to run: %s' % exc)
         return False
     try:
-        return result.read_text(encoding='utf-8', errors='ignore').strip() == 'True'
+        native = json.loads(result.read_text(encoding='utf-8'))
+        for message in native['detail']:
+            log(message)
+        return completed.returncode == 0 and native['passed'] and metrics_match(reported, native['metrics'])
     except Exception:
         return False
 
@@ -911,75 +960,26 @@ def check_ansys_analysis_step(mapdl, result_path):
     return True
 
 
-def check_ansys_result_fields(mapdl):
-    # MAPDL does not expose a portable field-name registry like ODB; use metric
-    # extraction as the field/readability check for parity with Abaqus fields.
-    return check_ansys_metrics(mapdl)
+def ansys_torsion_metrics(mapdl):
+    mapdl.allsel()
+    mapdl.csys(0)
+    mapdl.rsys(0)
+    mapdl.nsel('S', 'LOC', 'Y', 80 - 1e-5, 80 + 1e-5)
+    for axis in ('X', 'Z'):
+        mapdl.nsel('R', 'LOC', axis, -1e-5, 1e-5)
+    # A continuum node may coincide with the pilot. The applied Y moment
+    # distinguishes the pilot node independently of its solver-assigned label.
+    pilots = [int(n) for n in mapdl.mesh.nnum
+              if math.isclose(mapdl.get_value('NODE', int(n), 'F', 'MY'), 850., rel_tol=1e-4)]
+    if len(pilots) != 1:
+        raise ValueError('cannot identify the free-end torque pilot')
+    twist = float(mapdl.get_value('NODE', pilots[0], 'ROT', 'Y'))
+    mapdl.allsel()
+    peak = float(max(mapdl.post_processing.nodal_eqv_stress()))
+    return {'twist_angle_rad': twist, 'max_mises_mpa': peak}
 
 
-def check_ansys_metrics(mapdl):
-    metrics = ' '.join(TASK_SPEC.get('metrics', [])).lower()
-    checked = 0
-    if any(k in metrics for k in ['displacement', 'deflection', 'twist']):
-        val = _try_get(mapdl, 'NODE', 0, 'U', 'SUM')
-        if val is None:
-            try:
-                mapdl.run('NSORT,U,SUM,0,1,ALL')
-                val = float(mapdl.get_value('SORT', 0, 'MAX'))
-            except Exception:
-                val = None
-        if val is None or not (-1.0e6 <= val <= 1.0e6):
-            log('invalid displacement metric')
-            return False
-        checked += 1
-    if any(k in metrics for k in ['stress', 'mises', 'contact', 'reaction']):
-        val = None
-        try:
-            mapdl.run('NSORT,S,EQV,0,1,ALL')
-            val = float(mapdl.get_value('SORT', 0, 'MAX'))
-        except Exception:
-            pass
-        if val is None or abs(val) <= 1.0e-12 or abs(val) > 1.0e9:
-            log('invalid stress/contact metric')
-            return False
-        checked += 1
-    if any(k in metrics for k in ['temperature', 'thermal', 'heat']):
-        val = None
-        for comp in ('TEMP', 'T'):
-            try:
-                mapdl.run('NSORT,%s,,0,1,ALL' % comp)
-                val = float(mapdl.get_value('SORT', 0, 'MAX'))
-                break
-            except Exception:
-                pass
-        if val is None or not (-1000.0 <= val <= 5000.0):
-            log('invalid temperature metric')
-            return False
-        checked += 1
-    if any(k in metrics for k in ['frequency', 'freq']):
-        val = None
-        try:
-            val = float(mapdl.get_value('MODE', 1, 'FREQ'))
-        except Exception:
-            pass
-        if val is None or val <= 0.0:
-            log('invalid modal metric')
-            return False
-        checked += 1
-    if any(k in metrics for k in ['buckling', 'factor']):
-        val = None
-        try:
-            val = float(mapdl.get_value('MODE', 1, 'FREQ'))
-        except Exception:
-            pass
-        if val is None or not math.isfinite(val) or abs(val) <= 1.0e-12:
-            log('invalid buckling eigenvalue metric')
-            return False
-        checked += 1
-    return checked > 0 or bool(TASK_SPEC.get('expected_result_fields'))
-
-
-def check_ansys_with_mapdl(root, model_path, result_path):
+def check_ansys_with_mapdl(root, model_path, result_path, reported):
     mapdl = None
     try:
         from ansys.mapdl.core import launch_mapdl
@@ -1001,15 +1001,8 @@ def check_ansys_with_mapdl(root, model_path, result_path):
             return False
         mapdl.post1()
         mapdl.file(str(result_path.with_suffix('')), result_path.suffix.lstrip('.'))
-        try:
-            mapdl.set('LAST')
-        except Exception:
-            try:
-                mapdl.set(1, 1)
-            except Exception as exc:
-                log('cannot set result: %s' % exc)
-                return False
-        return check_ansys_result_fields(mapdl)
+        mapdl.set('LAST')
+        return metrics_match(reported, ansys_torsion_metrics(mapdl))
     except Exception as exc:
         log('ansys branch failed: %s' % exc)
         return False
@@ -1026,18 +1019,19 @@ def evaluate():
     if not has_solver_artifact(root):
         log('no solver result artifact found')
         return False, desktop
-    if not check_cli_metrics_json(root):
+    reported = read_cli_metrics(root)
+    if reported is None:
         return False, desktop
     abaqus_pair = find_abaqus_pair(root)
     if abaqus_pair:
         log('trying Abaqus-compatible branch')
-        if run_abaqus_checker(desktop, abaqus_pair[0], abaqus_pair[1]):
+        if run_abaqus_checker(desktop, abaqus_pair[0], abaqus_pair[1], reported):
             return True, desktop
         log('Abaqus-compatible branch did not pass')
     ansys_artifacts = find_ansys_artifacts(root)
     if ansys_artifacts:
         log('trying ANSYS-compatible branch')
-        if check_ansys_with_mapdl(desktop, ansys_artifacts[0], ansys_artifacts[1]):
+        if check_ansys_with_mapdl(desktop, ansys_artifacts[0], ansys_artifacts[1], reported):
             return True, desktop
         log('ANSYS-compatible branch did not pass')
     log('no acceptable solver branch passed')

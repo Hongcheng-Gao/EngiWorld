@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -62,7 +64,15 @@ def evaluate(submission_dir: str) -> bool:
         y = _parse_float(smd.get("y"))
         dx = _parse_float(smd.get("dx"))
         dy = _parse_float(smd.get("dy"))
-        if None in (x, y, dx, dy):
+        if not all(value is not None and math.isfinite(value) for value in (x, y, dx, dy)):
+            return False
+        rotation = re.fullmatch(r"S?R([+-]?(?:\d+(?:\.\d*)?|\.\d+))", smd.get("rot", "R0"))
+        if rotation is None or smd.get("layer") != "1":
+            return False
+        angle = float(rotation.group(1)) % 180.0
+        if math.isclose(angle, 90.0, abs_tol=1e-6):
+            dx, dy = dy, dx
+        elif min(angle, 180.0 - angle) > 1e-6:
             return False
         ex, ey, edx, edy = EXPECTED_PADS[name]
         if abs((x - center_x) - ex) > 1e-6 or abs((y - center_y) - ey) > 1e-6:
@@ -76,12 +86,8 @@ def evaluate(submission_dir: str) -> bool:
     markers = [c for c in pkg if c.tag == "circle" and c.get("layer") == "21"]
     if not markers:
         return False
-    texts = {t.text or "" for t in pkg.iter("text")}
-    if ">NAME" not in texts or ">VALUE" not in texts:
-        return False
-    if not any(t.get("layer") == "25" for t in pkg.iter("text")):
-        return False
-    if not any(t.get("layer") == "27" for t in pkg.iter("text")):
+    texts = {(t.text or "", t.get("layer")) for t in pkg.iter("text")}
+    if not {(">NAME", "25"), (">VALUE", "27")} <= texts:
         return False
     return True
 

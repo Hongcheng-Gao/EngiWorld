@@ -240,6 +240,8 @@ from Path.Post.Processor import PostProcessor
 EXPECTED_VERSION = ("0", "21", "2", "33771 (Git)")
 EXPECTED_COMMIT = "b9bfa5c5507506e4515816414cd27f4851d00489"
 EXPECTED_STEP_SHA256 = "ee23b94014200f74c5c9ce9a55442d0193ed2b7047a9bad478829a9e6fd10425"
+# The same STEP text with LF or CRLF line endings (the outer check pins the LF form).
+EXPECTED_STEP_SHA256S = {EXPECTED_STEP_SHA256, "b8583cb4f37edeac903aa1c2ca45e4f59496573aeeb28d139e28f24fb9a6bafa"}
 ENDMILL_SHAPE = pathlib.Path("/usr/lib/freecad/Mod/Path/Tools/Shape/endmill.fcstd")
 DRILL_SHAPE = pathlib.Path("/usr/lib/freecad/Mod/Path/Tools/Shape/drill.fcstd")
 TOOL_SHAPE_SHA256 = {
@@ -1121,7 +1123,7 @@ def validate(step_path, fcstd_path, nc_path, work_dir):
     if tuple(App.Version()[:4]) != EXPECTED_VERSION or App.Version()[-1] != EXPECTED_COMMIT:
         print("TASK_V06_DEBUG=version:%r" % (App.Version(),))
         return False
-    if hashlib.sha256(step_path.read_bytes()).hexdigest() != EXPECTED_STEP_SHA256:
+    if hashlib.sha256(step_path.read_bytes()).hexdigest() not in EXPECTED_STEP_SHA256S:
         print("TASK_V06_DEBUG=step-hash")
         return False
     source = Part.read(str(step_path))

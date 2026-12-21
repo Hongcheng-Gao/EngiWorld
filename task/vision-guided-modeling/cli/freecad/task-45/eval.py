@@ -26,7 +26,8 @@ def main():
     bb=s.BoundingBox(); actual=[bb.xmin,bb.xmax,bb.ymin,bb.ymax,bb.zmin,bb.zmax]
     for n,a,t in zip(("xmin","xmax","ymin","ymax","zmin","zmax"),actual,SPEC["bbox_bounds"]):
         if abs(a-t)>0.20: errors.append(f"bbox {n} {a:.4f} != {t:.4f}")
-    vol=float(s.Volume()); area=float(s.Area())
+    # Adaptive integration also measures exact rational B-spline faces correctly.
+    vol=float(s.Volume(1e-8)); area=float(s.Area())
     if abs(vol-SPEC["volume"])>max(0.25,SPEC["volume"]*0.0035): errors.append(f"volume {vol:.4f} != {SPEC['volume']:.4f}")
     if abs(area-SPEC["surface_area"])>max(0.5,SPEC["surface_area"]*0.006): errors.append(f"area {area:.4f} != {SPEC['surface_area']:.4f}")
     com=s.centerOfMass(s)

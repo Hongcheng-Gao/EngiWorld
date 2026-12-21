@@ -128,6 +128,9 @@ def no_script_bypass(root: Path) -> bool:
             if stat.S_ISFIFO(info.st_mode) or stat.S_ISSOCK(info.st_mode) or stat.S_ISCHR(info.st_mode):
                 return False
             if stat.S_ISLNK(info.st_mode):
+                # The task image ships Desktop/workspace -> /workspace; only that link is tolerated.
+                if child.name == "workspace" and os.readlink(child) == "/workspace":
+                    continue
                 return False
             if stat.S_ISREG(info.st_mode) and child.suffix.lower() in FORBIDDEN_SUFFIXES:
                 return False
@@ -430,6 +433,8 @@ import Path.Op.Util as PathOpUtil
 EXPECTED_VERSION=("0","21","2","33771 (Git)")
 EXPECTED_COMMIT="b9bfa5c5507506e4515816414cd27f4851d00489"
 EXPECTED_STEP_SHA256="3dee7fadff603a1a0da54840d1d09b1eceead6c5cdbafc83f2b090cc3289523f"
+# The same STEP text with LF or CRLF line endings (the outer check pins the LF form).
+EXPECTED_STEP_SHA256S={EXPECTED_STEP_SHA256,"8ec817c169849de20f8fd852faf71a7fffb18b48c21259f129d4fe88a4e46825"}
 HOLES=((-25.0,-15.0),(25.0,-15.0),(-25.0,15.0),(25.0,15.0))
 def num(v):return float(getattr(v,"Value",v))
 def close(a,b,t=1e-6):
@@ -632,7 +637,7 @@ def export(job,path):
 def validate(step_path,fcstd_path,outputs):
  version=tuple(App.Version())
  if tuple(version[:4])!=EXPECTED_VERSION or version[-1]!=EXPECTED_COMMIT:return False
- if hashlib.sha256(step_path.read_bytes()).hexdigest()!=EXPECTED_STEP_SHA256:return False
+ if hashlib.sha256(step_path.read_bytes()).hexdigest() not in EXPECTED_STEP_SHA256S:return False
  step_shape=Part.read(str(step_path));gs=geometry(step_shape)
  if gs is None or not all(close(a,b,.001) for a,b in zip(gs["bounds"],(-60,60,-40,40,0,12))):return False
  doc=App.openDocument(str(fcstd_path))

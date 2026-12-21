@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 
@@ -311,11 +311,46 @@ def cutting_segments(program: Program) -> list[Segment]:
     return rows
 
 
+def move_direction(move: Segment) -> tuple[float, float, float]:
+    dx = move.end.x - move.start.x
+    dy = move.end.y - move.start.y
+    dz = move.end.z - move.start.z
+    length = math.hypot(dx, dy, dz)
+    return dx / length, dy / length, dz / length
+
+
+def continuous_straight_moves(segments: list[Segment]) -> list[Segment]:
+    """Measure uninterrupted linear moves independently of the postprocessor's block length."""
+    result = []
+    index = 0
+    while index < len(segments):
+        first = last = segments[index]
+        index += 1
+        if first.motion in (0, 1):
+            heading = move_direction(first)
+            while index < len(segments):
+                nxt = segments[index]
+                if (nxt.motion, nxt.tool, nxt.spindle_on, nxt.spindle, nxt.feed, nxt.wcs) != (
+                    first.motion, first.tool, first.spindle_on, first.spindle, first.feed, first.wcs
+                ):
+                    break
+                if (nxt.start != last.end or nxt.line_number != last.line_number + 1
+                        or math.dist(move_direction(nxt), heading) > 1e-8):
+                    break
+                last = nxt
+                index += 1
+        if last is not first:
+            last = replace(last, start=first.start, samples=dense_line(first.start, last.end))
+        result.append(last)
+    return result
+
+
 def validate_slots(program: Program) -> None:
     if not program.terminated or not program.units_selected or not program.distance_mode_selected:
         raise EvaluationError("program is incomplete")
     if program.executable_blocks < 20 or not program.tools:
         raise EvaluationError("program is too small to establish four slots")
+    program = replace(program, segments=continuous_straight_moves(program.segments))
     cuts = cutting_segments(program)
     cutting_wcs = {segment.wcs for segment in cuts}
     if len(cutting_wcs) != 1:

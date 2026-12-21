@@ -304,72 +304,109 @@ def _has_angular_clusters(mesh: Mesh, check):
     return clusters >= int(check["count"])
 
 
+def _line_loops(segments):
+    # DXF LINE entities can arrive in either direction and in any order.
+    neighbours = {}
+    for start, end in segments:
+        if start == end or end in neighbours.get(start, ()):
+            raise ValueError("degenerate or duplicate edge")
+        neighbours.setdefault(start, []).append(end)
+        neighbours.setdefault(end, []).append(start)
+    if any(len(others) != 2 for others in neighbours.values()):
+        raise ValueError("open or branching outline")
+    loops = []
+    while neighbours:
+        start = next(iter(neighbours))
+        point, previous = start, None
+        loop = []
+        while True:
+            loop.append(point)
+            a, b = neighbours.pop(point)
+            previous, point = point, a if a != previous else b
+            if point == start:
+                break
+        loops.append(loop)
+    return loops
+
+
 def _parse_dxf(path: Path):
-    raw = [line.strip() for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()]
-    pairs = []
-    for i in range(0, len(raw) - 1, 2):
-        pairs.append((raw[i], raw[i + 1]))
-    entities = []
-    current = None
-    for code, value in pairs:
-        if code == "0":
-            if current:
-                entities.append(current)
-            current = {"type": value, "points": []}
-            continue
-        if current is None:
-            continue
-        if code == "10":
-            current.setdefault("_x", []).append(float(value))
-        elif code == "20":
-            xs = current.setdefault("_x", [])
-            if xs:
-                current["points"].append((xs.pop(0), float(value)))
-        elif code == "40":
-            current["radius"] = float(value)
-    if current:
-        entities.append(current)
-    circles = []
-    polylines = []
-    for ent in entities:
-        if ent.get("type") == "CIRCLE" and ent.get("points"):
-            x, y = ent["points"][0]
-            circles.append((x, y, float(ent.get("radius", 0.0))))
-        elif ent.get("type") in {"LWPOLYLINE", "POLYLINE"} and ent.get("points"):
-            polylines.append(ent["points"])
-    return circles, polylines
+    raw = path.read_text(encoding="utf-8", errors="strict").splitlines()
+    if len(raw) % 2:
+        raise ValueError("incomplete DXF group")
+    records = []
+    for code, value in zip(raw[::2], raw[1::2]):
+        code, value = int(code), value.strip()
+        if code == 0:
+            records.append((value, []))
+        elif records:
+            records[-1][1].append((code, value))
+    circles, segments = [], []
+    entities = False
+    vertices = None
+    def xy(x, y):
+        return (round(float(x), 6), round(float(y), 6))
+    def add_polyline(points, closed):
+        if closed and points[-1] != points[0]:
+            points.append(points[0])
+        segments.extend(zip(points, points[1:]))
+    for kind, groups in records:
+        props = dict(groups)
+        if kind == "SECTION":
+            entities = props.get(2) == "ENTITIES"
+        elif kind == "ENDSEC":
+            entities = False
+        elif entities and kind == "LINE":
+            segments.append((xy(props[10], props[20]), xy(props[11], props[21])))
+        elif entities and kind == "CIRCLE":
+            circles.append((*xy(props[10], props[20]), float(props[40])))
+        elif entities and kind == "LWPOLYLINE":
+            xs = [v for k, v in groups if k == 10]
+            ys = [v for k, v in groups if k == 20]
+            if len(xs) != len(ys) or any(float(v) for k, v in groups if k == 42):
+                raise ValueError("invalid or curved polyline")
+            add_polyline([xy(x, y) for x, y in zip(xs, ys)], int(props.get(70, 0)) & 1)
+        elif entities and kind == "POLYLINE":
+            vertices = []
+            closed = int(props.get(70, 0)) & 1
+        elif entities and kind == "VERTEX" and vertices is not None:
+            if float(props.get(42, 0)) != 0:
+                raise ValueError("curved legacy polyline")
+            vertices.append(xy(props[10], props[20]))
+        elif entities and kind == "SEQEND" and vertices is not None:
+            add_polyline(vertices, closed)
+            vertices = None
+        elif entities:
+            raise ValueError("unsupported outline entity")
+    if vertices is not None:
+        raise ValueError("unterminated polyline")
+    return circles, _line_loops(segments)
 
 
-def _dxf_circle(circles, check):
-    cx, cy = check["center"]
-    r = float(check["radius"])
-    tol = float(check.get("tol", 0.5))
-    return any(abs(x - cx) <= tol and abs(y - cy) <= tol and abs(rad - r) <= tol for x, y, rad in circles)
+def _polygon_hole(points, cx, cy, radius, tol):
+    # Check the chords as well as their endpoints, including one full winding.
+    points = [(x - cx, y - cy) for x, y in points]
+    if any(abs(math.hypot(x, y) - radius) > tol for x, y in points):
+        return False
+    winding = 0.0
+    for (x, y), (u, v) in zip(points, points[1:] + points[:1]):
+        if abs(math.hypot((x + u) / 2, (y + v) / 2) - radius) > tol:
+            return False
+        winding += math.atan2(x * v - y * u, x * u + y * v)
+    return math.isclose(abs(winding), 2 * math.pi, abs_tol=1e-5)
 
 
-def _dxf_rect(polylines, check):
-    width = float(check["width"])
-    height = float(check["height"])
-    cx, cy = check.get("center", [0.0, 0.0])
-    tol = float(check.get("tol", 0.75))
-    for pts in polylines:
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        if abs((max(xs) - min(xs)) - width) <= tol and abs((max(ys) - min(ys)) - height) <= tol:
-            if abs((max(xs) + min(xs)) / 2 - cx) <= tol and abs((max(ys) + min(ys)) / 2 - cy) <= tol:
-                return True
-    return False
-
-
-def _dxf_outline_min(polylines, check):
-    width = float(check["min_width"])
-    height = float(check["min_height"])
-    for pts in polylines:
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        if max(xs) - min(xs) >= width and max(ys) - min(ys) >= height:
-            return True
-    return False
+def _rectangle(points, spec):
+    cx, cy = spec["center"]
+    width, height, tol = spec["width"], spec["height"], spec["tol"]
+    x_sides = (cx - width / 2, cx + width / 2)
+    y_sides = (cy - height / 2, cy + height / 2)
+    area2 = 0.0
+    for (x, y), (u, v) in zip(points, points[1:] + points[:1]):
+        if not (any(max(abs(x-s), abs(u-s)) <= tol for s in x_sides)
+                or any(max(abs(y-s), abs(v-s)) <= tol for s in y_sides)):
+            return False
+        area2 += x*v - y*u
+    return abs(abs(area2) / 2 - width * height) <= 2 * tol * (width + height)
 
 
 def _run_mesh_check(mesh: Mesh, check):
@@ -419,19 +456,22 @@ def _evaluate_mesh(path: Path) -> bool:
 
 
 def _evaluate_dxf(path: Path) -> bool:
-    circles, polylines = _parse_dxf(path)
-    if len(circles) != int(SPEC.get("dxf_circle_count", len(circles))):
-        return False
-    if len(polylines) != int(SPEC.get("dxf_polyline_count", len(polylines))):
-        return False
-    for check in SPEC.get("checks", []):
-        if check["kind"] == "dxf_circle" and not _dxf_circle(circles, check):
-            return False
-        if check["kind"] == "dxf_rect" and not _dxf_rect(polylines, check):
-            return False
-        if check["kind"] == "dxf_outline_min" and not _dxf_outline_min(polylines, check):
-            return False
-    return True
+    circles, loops = _parse_dxf(path)
+    rectangle = next(check for check in SPEC["checks"] if check["kind"] == "dxf_rect")
+    tol = rectangle["tol"]
+    for hole in (check for check in SPEC["checks"] if check["kind"] == "dxf_circle"):
+        cx, cy = hole["center"]
+        radius = hole["radius"]
+        analytic = next((c for c in circles if math.hypot(c[0]-cx, c[1]-cy) <= tol
+                         and abs(c[2] - radius) <= tol), None)
+        if analytic is not None:
+            circles.remove(analytic)
+        else:
+            polygon = next((p for p in loops if _polygon_hole(p, cx, cy, radius, tol)), None)
+            if polygon is None:
+                return False
+            loops.remove(polygon)
+    return not circles and len(loops) == 1 and _rectangle(loops[0], rectangle)
 
 
 def _evaluate_csg(path: Path) -> bool:

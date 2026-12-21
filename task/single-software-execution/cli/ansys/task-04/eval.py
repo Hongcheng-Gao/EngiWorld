@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 import subprocess
 
@@ -45,11 +46,12 @@ def extract_predictions(mapdl) -> dict:
     mapdl.resume(DB_FILE.stem, "db")
     mapdl.post1()
     mapdl.file(RESULT_FILE.stem, RESULT_FILE.suffix.lstrip("."))
-    mapdl.set(1, "LAST")
+    mapdl.set("LAST")
 
     n4 = node_at_x(mapdl, 4.0)
     n6 = node_at_x(mapdl, 6.0)
     return {
+        "final_time_s": float(mapdl.get_value("ACTIVE", 0, "SET", "TIME")),
         "temp_x4_c": float(mapdl.get_value("NODE", n4, "TEMP")),
         "temp_x6_c": float(mapdl.get_value("NODE", n6, "TEMP")),
         "temp_max_c": sort_max(mapdl, "TEMP"),
@@ -132,8 +134,59 @@ def _check_bounds_from_instruction(mapdl, task_name: str) -> bool:
     return True
 
 
+def _material_properties_match(mapdl):
+    # Inspect the materials assigned to the modeled body, excluding support,
+    # contact and other auxiliary elements with their own material IDs.
+    mapdl.allsel()
+    mesh = mapdl.mesh
+    material_ids = {
+        int(material) for kind, material in zip(mesh.etype, mesh.material_type)
+        if int(kind) in {70}
+    }
+    if not material_ids:
+        return False
+    # Numerical tolerance covers input/storage precision in the stated units.
+    requirements = (
+        (("KXX",), (0.05,)),
+        (("C",), (460.0,)),
+        (("DENS",), (7.85e-06,)),
+    )
+    for material_id in material_ids:
+        for labels, targets in requirements:
+            for temperature in (20, 100):
+                actual = None
+                for label in labels:
+                    try:
+                        value = float(mapdl.get_value(label, material_id, "TEMP", temperature))
+                    except (RuntimeError, ValueError, TypeError):
+                        continue
+                    if value != 0:
+                        actual = value
+                        break
+                if actual is None or not any(math.isclose(actual, target, rel_tol=1e-4) for target in targets):
+                    return False
+    return True
+
+
+def solution_matches_instruction(pred: dict) -> bool:
+    if not all(math.isfinite(float(value)) for value in pred.values()):
+        return False
+    return (
+        math.isclose(pred["final_time_s"], 10.0, abs_tol=1e-5)
+        and math.isclose(pred["temp_max_c"], 100.0, abs_tol=0.05)
+        and 20.0 < pred["temp_x6_c"] < pred["temp_x4_c"] < 100.0
+    )
+
+
 def passes_process_checks(mapdl, pred: dict, task_name: str) -> bool:
+    if not solution_matches_instruction(pred):
+        return False
     mapdl.resume(DB_FILE.stem, "db")
+    mapdl.finish()
+    mapdl.prep7()
+    if not _material_properties_match(mapdl):
+        return False
+    mapdl.finish()
     if not _check_bounds_from_instruction(mapdl, task_name):
         return False
 
@@ -169,11 +222,36 @@ def passes_process_checks(mapdl, pred: dict, task_name: str) -> bool:
 
     return True
 
+def result_material_conflicts(path: Path) -> bool:
+    """Prove a saved material contradicts the task when scalar MP records suffice.
+
+    A missing reader, a table-based material, or an older record format leaves
+    the decision to the original MAPDL model and solution checks.
+    """
+    try:
+        from ansys.mapdl.reader import read_binary
+
+        result = read_binary(str(path))
+        values = [row.get("KXX") for row in result.materials.values()]
+        if not values or any(not isinstance(v, (float, int)) for v in values):
+            return False
+        targets = (0.05,)
+        # Ignore unused materials: reject here only if no material definition
+        # in the result can supply the required scalar property.
+        return all(not any(math.isclose(v, target, rel_tol=1e-4) for target in targets)
+                   for v in values)
+    except Exception:
+        return False
+
+
 def evaluate() -> bool:
-    _kill_ansys_related()
     if any(not is_nonempty_file(p) for p in REQUIRED_FILES):
         return False
 
+    if result_material_conflicts(RESULT_FILE):
+        return False
+
+    _kill_ansys_related()
     mapdl = None
     ok = False
     try:

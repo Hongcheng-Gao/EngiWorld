@@ -62,6 +62,22 @@ OPENSTUDIO_IDF_MEASURE_XML = """<?xml version="1.0"?>
 """
 
 
+def desktop() -> Path:
+    configured = os.environ.get("ENGIWORLD_DESKTOP")
+    if configured:
+        return Path(configured)
+    return Path("/home/user/Desktop")
+
+
+DESKTOP = desktop()
+
+
+def clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
+    return max(low, min(high, float(value)))
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 # Recorded SHA256 -> current published SHA256 for verified line-ending revisions.
@@ -85,24 +101,6 @@ def published_sha256_matches(actual, recorded):
 
 
 
-def desktop() -> Path:
-    configured = os.environ.get("ENGIWORLD_DESKTOP")
-    if configured:
-        return Path(configured)
-    return Path("/home/user/Desktop")
-
-
-DESKTOP = desktop()
-
-
-def clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
-    return max(low, min(high, float(value)))
-
-
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -113,7 +111,7 @@ def write_result(result: dict) -> None:
             (DESKTOP / name).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         except Exception:
             pass
-    print("True" if result.get("valid") else "False")
+    print(json.dumps({"valid": bool(result.get("valid")), "score": float(result.get("score") or 0.0)}, sort_keys=True))
 
 
 def metric_close(a: float, b: float, rel: float = 0.03, abs_tol: float = 0.05) -> bool:
@@ -913,8 +911,14 @@ def compare_submitted_sql_to_rerun(submitted: dict, rerun: dict) -> list[str]:
     return failures
 
 
+# The baseline.idf run through the same OpenStudio 3.11 / EnergyPlus 25.2 workflow, with annual
+# energy taken from the weather-year run period only (design days excluded, as the task states).
+# constraints.json mixes design-day energy into the annual totals. Score against the native values.
+NATIVE_BASELINE_METRICS = {'carbon_kgco2e': 4056.4070156346934, 'cooling_kwh': 0.0, 'daylight_proxy': 0.6168, 'equipment_kwh': 2514.2227646551582, 'eui_kwh_m2': 161.66275728829496, 'fan_kwh': 0.0, 'heating_kwh': 9593.242468703815, 'hvac_energy_kwh': 9593.242468703815, 'iaq_proxy': 0.8515, 'lighting_kwh': 3412.1594663175374, 'peak_cooling_kw': 2.0659555316821394, 'peak_heating_kw': 5.2092583419559695, 'total_site_energy_kwh': 15519.624699676315, 'unmet_hours': 0.0}
+
+
 def score_from_metrics(constraints: dict, metrics: dict) -> tuple[float, dict]:
-    baseline = constraints["baseline"]["metrics"]
+    baseline = dict(constraints["baseline"]["metrics"], **NATIVE_BASELINE_METRICS)
     components: dict[str, float] = {}
     score = 0.0
     for term in constraints["scoring"]["terms"]:
@@ -947,9 +951,12 @@ def main() -> None:
         "weather": DESKTOP / "weather.epw",
     }
     failures: list[str] = []
-    for key in ("constraints", "baseline", "weather"):
-        if not paths[key].is_file():
-            failures.append(f"input_missing:{paths[key].name}")
+    # Every listed output is required by the task. Reject incomplete submissions
+    # before attempting a native workflow; stdout must still contain a numeric result.
+    for key, path in paths.items():
+        if not path.is_file() or path.stat().st_size == 0:
+            prefix = "input_missing" if key in {"constraints", "baseline", "weather"} else "submission_missing_or_empty"
+            failures.append(f"{prefix}:{path.relative_to(DESKTOP).as_posix()}")
     if failures:
         write_result({"valid": False, "score": 0.0, "hard_failures": failures, "metrics": {}})
         return
@@ -1028,6 +1035,278 @@ def main() -> None:
             "score_output": str(DESKTOP / "score.json"),
         }
     write_result(result)
+
+
+
+_package_idf_validation = validate_idf_and_constraints
+def validate_idf_and_constraints(constraints, metadata, idf_text, paths):
+    """Resolve only preserved baseline defaults and declared model quantities."""
+    import copy
+    metadata=copy.deepcopy(metadata)
+    selected=metadata.get('design_variables') or {}
+    baseline=constraints['baseline']['design_variables']
+    quantities=metadata.get('model_quantities') or {}
+    objects=parse_idf_objects(idf_text)
+    for field,kind in [('space_count','space'),('thermal_zone_count','zone')]:
+        measured=sum(k==kind for k,v in objects)
+        if kind=='space' and measured==0:
+            # EnergyPlus also permits the original Zone-only representation:
+            # each zone then has one implicit default space.
+            measured=sum(k=='zone' for k,v in objects)
+        if field in quantities and quantities[field]!=measured:
+            return ['optimized_idf:quantity_does_not_match_native_objects:'+field],{}
+        quantities[field]=measured
+    metadata['model_quantities']=quantities
+    allowed=constraints['hard_constraints']['variable_ranges']
+    failures=[]
+    for key,value in selected.items():
+        if key not in allowed and key in baseline and key not in quantities:
+            try:
+                if not math.isclose(float(value),float(baseline[key]),rel_tol=1e-7,abs_tol=1e-7):
+                    failures.append('optimized_idf:noneditable_variable_changed:'+key)
+            except (TypeError,ValueError):failures.append('optimized_idf:invalid_design_variable:'+key)
+    resolved=dict(baseline)
+    resolved.update(selected)
+    for key in ('floor_area_m2','space_count','thermal_zone_count','exterior_wall_area_m2','window_area_m2'):
+        if key in quantities:
+            if key in selected and not metric_close(float(selected[key]),float(quantities[key]),rel=1e-6,abs_tol=1e-6):
+                failures.append('optimized_idf:conflicting_model_quantity:'+key)
+            resolved[key]=quantities[key]
+    # A missing editable variable has no implied design choice. Preserve the
+    # original range check, rather than filling it from the baseline.
+    for key in allowed:
+        if key not in selected:resolved.pop(key,None)
+    metadata['design_variables']=resolved
+    if any(key not in resolved for key in allowed):
+        return failures+['optimized_idf:missing_design_variable:'+k for k in allowed if k not in resolved],{}
+    try:
+        extra,variables=_package_idf_validation(constraints,metadata,idf_text,paths)
+    except (KeyError,ValueError,TypeError,IndexError,ZeroDivisionError) as exc:
+        return failures+['optimized_idf:invalid_metadata_or_object:'+str(exc)],{}
+    failures.extend(extra)
+    # Preserved input objects are compared structurally. Changes are allowed
+    # only in object fields bound to the published design variables.
+    failures.extend(preserved_idf_fields(paths['baseline'].read_text(),idf_text,allowed))
+    return failures,variables
+
+
+def preserved_idf_fields(baseline_text, actual_text, allowed):
+    """Protect geometry and noneditable fields while allowing declared changes."""
+    base=parse_idf_objects(baseline_text);actual=parse_idf_objects(actual_text)
+    def index(objects):
+        result={}
+        for kind,fields in objects:
+            if kind.startswith('output:') or kind in {'outputcontrol:table:style','output:diagnostics'}:continue
+            name=fields[0].casefold() if fields else ''
+            result.setdefault((kind,name),[]).append(fields)
+        return result
+    b,a=index(base),index(actual);errors=[]
+    for key,baseline_objects in b.items():
+        kind,name=key
+        if kind in {'shading:building:detailed','daylighting:controls','daylighting:referencepoint'}:continue
+        if key not in a or len(a[key])!=len(baseline_objects):
+            errors.append('optimized_idf:preserved_object_missing:'+kind+':'+name);continue
+        for old,new in zip(baseline_objects,a[key]):
+            editable=set()
+            if kind=='material' and name in ('wall-mat','roof-mat'):editable={2,3}
+            elif kind=='material' and name=='floor-mat' and 'thermal_mass_level' in allowed:editable={4}
+            elif kind=='material' and name=='internal-mass-mat':editable={2}
+            elif kind=='windowmaterial:simpleglazingsystem':editable={1,2}
+            elif kind in {'lights','electricequipment','people'}:editable={5,10} if kind=='lights' else {5}
+            elif kind=='zoneinfiltration:designflowrate':editable={7}
+            elif kind=='fenestrationsurface:detailed':editable=set(range(9,max(len(old),len(new))))
+            elif kind=='schedule:compact' and name in {'heating-sp','cooling-sp','occupancy-schedule','hvac-availability'}:
+                # Native bindings validate time/value segments. Calendar selectors
+                # stay fixed so a design cannot remove occupied days.
+                old_headers=[v.casefold() for v in old if v.casefold().startswith(('through:','for:'))]
+                new_headers=[v.casefold() for v in new if v.casefold().startswith(('through:','for:'))]
+                if old_headers!=new_headers:errors.append('optimized_idf:schedule_calendar_changed:'+name)
+                continue
+            elif kind=='schedule:compact' and name in {'stacks-load-schedule','service-load-schedule'}:
+                # Their fractions stay fixed; occupied-hours is an editable
+                # variable, so the daytime endpoints follow that schedule.
+                editable={i for i,v in enumerate(old) if v.casefold().startswith('until:')}
+            elif kind=='internalmass':editable={3}
+            for i in range(max(len(old),len(new))):
+                if i in editable:continue
+                x=old[i].strip() if i<len(old) else '';y=new[i].strip() if i<len(new) else ''
+                try:equal=math.isclose(float(x),float(y),rel_tol=1e-7,abs_tol=1e-7)
+                except ValueError:equal=x.casefold()==y.casefold()
+                if not equal:errors.append(f'optimized_idf:preserved_field_changed:{kind}:{name}:{i}')
+    adjustable_types={'shading:building:detailed','daylighting:controls','daylighting:referencepoint'}
+    if 'thermal_mass_level' in allowed:adjustable_types.update({'internalmass'})
+    for key in set(a)-set(b):
+        if key[0] not in adjustable_types:
+            errors.append('optimized_idf:undeclared_object_added:'+key[0]+':'+key[1])
+    return errors
+
+
+def read_sql_metrics(path, area_m2=0.0, proxy=None):
+    """Read native annual metrics, using each meter and zone exactly once."""
+    if not path.is_file() or path.stat().st_size<1024:return {},['eplusout.sql:missing_or_too_small']
+    conn=None
+    try:
+        conn=sqlite3.connect('file:'+str(path.resolve())+'?mode=ro',uri=True)
+        for table in ('ReportDataDictionary','ReportData','Time','EnvironmentPeriods','Simulations'):
+            if not table_exists(conn,table):return {},['eplusout.sql:missing_standard_table:'+table]
+        if table_exists(conn,'EWOptimizationMetrics'):return {},['eplusout.sql:forbidden_custom_metrics_table']
+        row=conn.execute('select EnergyPlusVersion from Simulations order by SimulationIndex desc limit 1').fetchone()
+        if not row or '25.2.0' not in row[0]:return {},['eplusout.sql:wrong_energyplus_version']
+        if table_exists(conn,'Errors') and conn.execute('select count(*) from Errors where ErrorType in (1,2)').fetchone()[0]:
+            return {},['eplusout.sql:severe_or_fatal_errors']
+        dictionary=standard_rows(conn,'ReportDataDictionary')
+        annual_indices={r[0] for r in conn.execute('select EnvironmentPeriodIndex from EnvironmentPeriods where EnvironmentType=3')}
+        if not annual_indices:return {},['eplusout.sql:missing_weather_run_period']
+        records={};all_records={}
+        for idx,time,value,interval in conn.execute('''select r.ReportDataDictionaryIndex,r.TimeIndex,r.Value,t.Interval
+                from ReportData r join Time t on t.TimeIndex=r.TimeIndex join EnvironmentPeriods e
+                on e.EnvironmentPeriodIndex=t.EnvironmentPeriodIndex where coalesce(t.WarmupFlag,0)=0'''):
+            if not math.isfinite(float(value)):return {},['eplusout.sql:non_finite_value']
+            all_records.setdefault(idx,[]).append((time,float(value),float(interval or 0)))
+        annual_times={row[0] for row in conn.execute('select TimeIndex from Time where EnvironmentPeriodIndex in (select EnvironmentPeriodIndex from EnvironmentPeriods where EnvironmentType=3)')}
+        for idx,rows in all_records.items():
+            records[idx]=[row for row in rows if row[0] in annual_times]
+        priorities={'zone timestep':0,'hvac system timestep':0,'timestep':0,'hourly':1,'daily':2,'monthly':3,'run period':4,'annual':4}
+        def series(names,meter=None,include_design_days=False):
+            source=all_records if include_design_days else records
+            candidates={}
+            for d in dictionary:
+                if str(d['Name']).casefold() not in {n.casefold() for n in names}:continue
+                if meter is not None and bool(d['IsMeter'])!=meter:continue
+                if not source.get(d['ReportDataDictionaryIndex']):continue
+                key=(str(d['Name']).casefold(),str(d['KeyValue']).casefold())
+                rank=priorities.get(str(d['ReportingFrequency']).casefold(),100)
+                if key not in candidates or rank<candidates[key][0]:candidates[key]=(rank,d)
+            return [(d,source[d['ReportDataDictionaryIndex']]) for _,d in candidates.values()]
+        def energy(names,meter=None):
+            data=series(names,meter)
+            if not data:return None
+            return sum(to_kwh(sum(v for _,v,_ in rows),str(d['Units'])) for d,rows in data)
+        def first_energy(groups):
+            for names,is_meter in groups:
+                value=energy(names,is_meter)
+                if value is not None:return value
+            return None
+        def peak(rate_names,energy_names):
+            data=series(rate_names,False,include_design_days=True)
+            if data:
+                simultaneous={}
+                for d,rows in data:
+                    factor=.001 if str(d['Units']).casefold()=='w' else 1.
+                    for t,v,_ in rows:simultaneous[t]=simultaneous.get(t,0)+v*factor
+                return max(simultaneous.values())
+            data=series(energy_names,True,include_design_days=True);simultaneous={}
+            for d,rows in data:
+                if priorities.get(str(d['ReportingFrequency']).casefold(),100)>1:continue
+                for t,v,minutes in rows:
+                    if minutes>0:simultaneous[t]=simultaneous.get(t,0)+to_kwh(v,str(d['Units']))/(minutes/60)
+            return max(simultaneous.values()) if simultaneous else None
+        heating=first_energy([(['Zone Ideal Loads Supply Air Total Heating Energy'],False),(['DistrictHeatingWater:Facility'],True),(['DistrictHeating:Facility'],True)])
+        cooling=first_energy([(['Zone Ideal Loads Supply Air Total Cooling Energy'],False),(['DistrictCooling:Facility'],True)])
+        electricity=energy(['Electricity:Facility'],True)
+        lighting=energy(['InteriorLights:Electricity'],True)
+        equipment=energy(['InteriorEquipment:Electricity'],True)
+        fans=energy(['Fans:Electricity'],True)
+        if any(v is None for v in (heating,cooling,electricity,lighting,equipment)):
+            return {},['eplusout.sql:missing_annual_energy_output']
+        fans=0. if fans is None else fans
+        total=heating+cooling+electricity
+        metrics=dict(total_site_energy_kwh=total,eui_kwh_m2=total/area_m2,heating_kwh=heating,cooling_kwh=cooling,
+                     lighting_kwh=lighting,equipment_kwh=equipment,fan_kwh=fans,hvac_energy_kwh=heating+cooling+fans,
+                     electricity_kwh=electricity,district_heating_kwh=heating,floor_area_m2=area_m2,
+                     carbon_kgco2e=(cooling+lighting+equipment+fans)*.385+heating*.185)
+        metrics['peak_heating_kw']=peak(['Zone Ideal Loads Zone Total Heating Rate'],['DistrictHeatingWater:Facility','DistrictHeating:Facility'])
+        metrics['peak_cooling_kw']=peak(['Zone Ideal Loads Zone Total Cooling Rate'],['DistrictCooling:Facility'])
+        metrics['peak_electricity_kw']=peak([],['Electricity:Facility'])
+        unmet=[]
+        if table_exists(conn,'TabularDataWithStrings'):
+            for name in ('Heating','Cooling'):
+                rows=conn.execute('''select Value from TabularDataWithStrings where ReportName='AnnualBuildingUtilityPerformanceSummary'
+                    and TableName='Comfort and Setpoint Not Met Summary' and RowName=? and ColumnName='Facility' ''',
+                    ('Time Setpoint Not Met During Occupied '+name,)).fetchall()
+                if rows:unmet.append(float(rows[0][0]))
+        if len(unmet)!=2:return {},['eplusout.sql:missing_occupied_unmet_hours']
+        metrics['unmet_hours']=sum(unmet)
+        metrics['unmet_heating_hours'],metrics['unmet_cooling_hours']=unmet
+        if any(metrics[k] is None for k in ('peak_heating_kw','peak_cooling_kw')):
+            return {},['eplusout.sql:missing_native_peak_output']
+        if proxy:
+            for key in ('daylight_proxy','iaq_proxy'):
+                if key in proxy:metrics[key]=proxy[key]
+        return metrics,[]
+    except (sqlite3.Error,ValueError,TypeError,ZeroDivisionError) as exc:
+        return {},['eplusout.sql:query_failed:'+str(exc)]
+    finally:
+        if conn is not None:conn.close()
+
+
+def read_energy_report(path):
+    if not path.is_file():return {},['energy_report.csv:missing']
+    try:
+        with path.open(newline='',encoding='utf-8-sig') as stream:rows=list(csv.DictReader(stream))
+        if not rows:return {},['energy_report.csv:empty']
+        if 'metric' in rows[0] and 'value' in rows[0]:
+            result={}
+            for row in rows:
+                key=str(row['metric']).strip()
+                if not key or key in result:return {},['energy_report.csv:duplicate_or_empty_metric']
+                result[key]=float(row['value'])
+            return result,[]
+        if len(rows)==1:return rows[0],[]
+        return {},['energy_report.csv:ambiguous_layout']
+    except (OSError,ValueError,csv.Error) as exc:return {},['energy_report.csv:parse_failed:'+str(exc)]
+
+
+def validate_reports(constraints, variables, proxy, sql_metrics, report, summary, paths, metrics_from_energyplus_rerun):
+    errors=[]
+    aliases={'peak_electric_kw':'peak_electricity_kw','heating_unmet_hours':'unmet_heating_hours',
+             'cooling_unmet_hours':'unmet_cooling_hours','unmet_heating_h':'unmet_heating_hours',
+             'unmet_cooling_h':'unmet_cooling_hours'}
+    def canonical(key):return aliases.get(key,key)
+    required={'total_site_energy_kwh','eui_kwh_m2','unmet_hours'}
+    required.update(term['metric'] for term in constraints['scoring']['terms'] if term['metric'] not in {'daylight_proxy','iaq_proxy'})
+    def check(values,label):
+        numeric={canonical(k):v for k,v in values.items() if canonical(k) in sql_metrics}
+        for key in required:
+            if key not in numeric:errors.append(label+':missing_objective_or_feasibility_metric:'+key)
+        for key,value in numeric.items():
+            if key in ('daylight_proxy','iaq_proxy'):continue # deterministic proxies, not native SQL observables
+            try:
+                value=float(value)
+                expected=float(sql_metrics[key])
+                # Native SQL tabular reports sometimes round GJ to two decimals.
+                # Bound that printed precision by 1.5 kWh for annual totals.
+                abs_tol=1.5 if key.endswith('_kwh') else .001 if key.endswith('_kw') else .05
+                if not math.isfinite(value) or not metric_close(value,expected,rel=.0001,abs_tol=abs_tol):
+                    errors.append(label+':mismatch_with_sql:'+key)
+            except (TypeError,ValueError):errors.append(label+':non_numeric:'+key)
+    check(report,'energy_report.csv')
+    values=summary.get('metrics')
+    if not isinstance(values,dict):values={k:v for k,v in summary.items() if k in sql_metrics}
+    check(values,'design_summary.json')
+    # Hashes are mandatory in the IDF metadata. Report hash fields, if provided,
+    # must also be truthful; duplicating them in every report is optional.
+    hashes=dict(summary)
+    for name in ('hashes','input_hashes'):
+        if isinstance(summary.get(name),dict):hashes.update(summary[name])
+    names={'source_baseline_sha256':'baseline','baseline_idf_sha256':'baseline','optimized_idf_sha256':'optimized',
+           'constraints_sha256':'constraints','weather_sha256':'weather','eplusout_sql_sha256':'sql'}
+    for key,path_key in names.items():
+        if key in hashes and not published_sha256_matches(hashes[key],sha256_file(paths[path_key])):errors.append('design_summary.json:hash_mismatch:'+key)
+    hard=constraints['hard_constraints']
+    if sql_metrics.get('unmet_hours',float('inf'))>float(hard['max_unmet_hours']):errors.append('metrics:unmet_hours_exceed_hard_limit')
+    if sql_metrics.get('total_site_energy_kwh',-1)<float(hard['min_total_site_energy_kwh_per_m2'])*float(variables['floor_area_m2']):errors.append('metrics:implausibly_low_total_energy')
+    if any(not math.isfinite(float(v)) or float(v)<-1e-8 for k,v in sql_metrics.items() if not k.startswith('_')):errors.append('metrics:negative_or_nonfinite_native_metric')
+    return errors
+
+
+def compare_submitted_sql_to_rerun(submitted,rerun):
+    errors=[]
+    for key in ('total_site_energy_kwh','eui_kwh_m2','heating_kwh','cooling_kwh','lighting_kwh','equipment_kwh','fan_kwh',
+                'peak_heating_kw','peak_cooling_kw','unmet_hours'):
+        if key not in submitted or key not in rerun or not metric_close(float(submitted[key]),float(rerun[key]),rel=.0001,abs_tol=.05):
+            errors.append('eplusout.sql:submitted_mismatch_with_evaluator_rerun:'+key)
+    return errors
 
 
 if __name__ == "__main__":

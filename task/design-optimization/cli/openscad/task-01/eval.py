@@ -154,37 +154,36 @@ def base_contact_metrics(mesh):
 
 
 def straight_fin_metrics(mesh):
-    """Measure paired, long Y-facing sides of straight fins above the base."""
+    """Measure each connected planar fin side as a surface, across all its triangles."""
     triangles = np.asarray(mesh.triangles, dtype=float)
     normals = np.asarray(mesh.face_normals, dtype=float)
-    planes = {}
-    for tri, normal in zip(triangles, normals):
-        if abs(float(normal[0])) < 0.98 or np.ptp(tri[:, 0]) > TOL:
-            continue
-        y_span = float(np.ptp(tri[:, 1]))
-        z_span = float(np.ptp(tri[:, 2]))
-        if y_span < CASE_SPEC["min_fin_run_mm"] - TOL or z_span < 18.0:
-            continue
-        x = round(float(np.mean(tri[:, 0])), 3)
-        entry = planes.setdefault(x, {"area_yz": 0.0, "y_min": 1e9, "y_max": -1e9, "z_min": 1e9, "z_max": -1e9})
-        edge_a = tri[1, 1:] - tri[0, 1:]
-        edge_b = tri[2, 1:] - tri[0, 1:]
-        entry["area_yz"] += 0.5 * abs(float(edge_a[0] * edge_b[1] - edge_a[1] * edge_b[0]))
-        entry["y_min"] = min(entry["y_min"], float(np.min(tri[:, 1])))
-        entry["y_max"] = max(entry["y_max"], float(np.max(tri[:, 1])))
-        entry["z_min"] = min(entry["z_min"], float(np.min(tri[:, 2])))
-        entry["z_max"] = max(entry["z_max"], float(np.max(tri[:, 2])))
+    candidates = np.flatnonzero((np.abs(normals[:, 0]) >= 0.98) & (np.ptp(triangles[:, :, 0], axis=1) <= TOL))
+    plane_x = np.round(np.mean(triangles[:, :, 0], axis=1), 3)
+    neighbors = {face: [] for face in candidates}
+    for a, b in mesh.face_adjacency:
+        if a in neighbors and b in neighbors and plane_x[a] == plane_x[b]:
+            neighbors[a].append(b)
+            neighbors[b].append(a)
 
-    valid_planes = []
-    for x, data in planes.items():
+    side_planes = set()
+    unvisited = set(neighbors)
+    while unvisited:
+        seed = unvisited.pop()
+        component = [seed]
+        for face in component:
+            for adjacent in neighbors[face]:
+                if adjacent in unvisited:
+                    unvisited.remove(adjacent)
+                    component.append(adjacent)
+        side = triangles[component]
         if (
-            data["area_yz"] >= 700.0
-            and data["y_max"] - data["y_min"] >= CASE_SPEC["min_fin_run_mm"] - TOL
-            and data["z_min"] <= CASE_SPEC["base_thickness_mm"] + TOL
-            and data["z_max"] >= CASE_SPEC["min_fin_top_z_mm"] - TOL
+            projected_area(side, [1, 2]) >= 700.0
+            and np.ptp(side[:, :, 1]) >= CASE_SPEC["min_fin_run_mm"] - TOL
+            and np.min(side[:, :, 2]) <= CASE_SPEC["base_thickness_mm"] + TOL
+            and np.max(side[:, :, 2]) >= CASE_SPEC["min_fin_top_z_mm"] - TOL
         ):
-            valid_planes.append(x)
-    valid_planes.sort()
+            side_planes.add(plane_x[seed])
+    valid_planes = sorted(side_planes)
 
     thicknesses = []
     gaps = []
@@ -312,7 +311,7 @@ def write_result(result):
             (DESKTOP / name).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         except Exception:
             pass
-    print("True" if result.get("valid") else "False")
+    print(json.dumps({"valid": bool(result.get("valid")), "score": float(result.get("score") or 0.0)}, sort_keys=True))
 
 
 def main():
@@ -332,6 +331,116 @@ def main():
     except Exception as exc:
         result = {"case_id": CASE_SPEC["case_id"], "valid": False, "score": 0.0, "errors": [str(exc)], "metrics": {}}
     write_result(result)
+
+
+
+def design_summary_errors():
+    path = DESKTOP / 'design_summary.json'
+    if not path.is_file():
+        return ['design_summary:missing']
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or not data:
+            return ['design_summary:must_be_nonempty_json_object']
+    except Exception as exc:
+        return [f'design_summary:unreadable:{exc}']
+    return []
+
+
+def base_contact_metrics(mesh):
+    """Measure the actual footprint and the whole base, including inset bases."""
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    triangles = np.asarray(mesh.triangles, dtype=float)
+    normals = np.asarray(mesh.face_normals)
+    eps = 1e-5  # STL float32 coordinates at an 80 mm scale.
+    bottom = triangles[(np.max(np.abs(triangles[:, :, 2]), axis=1) <= eps)
+                       & (normals[:, 2] < -0.99)]
+    if not len(bottom):
+        return {'base_contact_area_mm2': 0.0, 'base_contact_span_mm': [0, 0],
+                'base_prism_missing_volume_mm3': float('inf')}
+    footprint = unary_union([Polygon(t[:, :2]) for t in bottom])
+    # Integrate all material below the required base top. Compare the geometric
+    # intersection with a vertical extrusion of the actual bottom footprint.
+    import manifold3d as md
+    raw = md.Mesh(vert_properties=np.asarray(mesh.vertices, dtype=np.float32),
+                  tri_verts=np.asarray(mesh.faces, dtype=np.uint32))
+    actual = md.Manifold(raw)
+    if actual.is_empty():
+        raise ValueError('solid:invalid_boolean_mesh')
+    polygons = [footprint] if footprint.geom_type == 'Polygon' else list(footprint.geoms)
+    contours = []
+    for polygon in polygons:
+        from shapely.geometry.polygon import orient
+        polygon = orient(polygon, sign=1.0)
+        contours.append(np.asarray(polygon.exterior.coords[:-1], dtype=float))
+        contours.extend(np.asarray(ring.coords[:-1], dtype=float) for ring in polygon.interiors)
+    prism = md.CrossSection(contours, md.FillRule.NonZero).extrude(CASE_SPEC['base_thickness_mm'])
+    missing = (prism - actual).volume()
+    b = footprint.bounds
+    return {'base_contact_area_mm2': footprint.area,
+            'base_contact_span_mm': [b[2]-b[0], b[3]-b[1]],
+            'base_prism_missing_volume_mm3': max(0.0, missing)}
+
+
+def straight_fin_metrics(mesh):
+    """Use a horizontal section above the base and verify every fin's extrusion."""
+    from shapely.geometry import Polygon
+    import manifold3d as md
+    solid = md.Manifold(md.Mesh(vert_properties=np.asarray(mesh.vertices,dtype=np.float32),
+                               tri_verts=np.asarray(mesh.faces,dtype=np.uint32)))
+    section = solid.slice(CASE_SPEC['min_fin_top_z_mm']-0.01)
+    triangles=np.asarray(mesh.triangles)
+    levels={}
+    for triangle,normal in zip(triangles,mesh.face_normals):
+        z=float(triangle[:,2].mean())
+        if normal[2]>.9999 and np.ptp(triangle[:,2])<1e-5 and 4.-1e-4<=z<24.-1e-4:
+            levels.setdefault(round(z,5),0.)
+            levels[round(z,5)]+=float(np.linalg.norm(np.cross(triangle[1]-triangle[0],triangle[2]-triangle[0]))/2)
+    base_top=max(levels,key=levels.get) if levels else 4.
+    polygons = [Polygon(r) for r in section.to_polygons()]
+    polygons = sorted([p for p in polygons if p.area > 1e-5], key=lambda p:p.bounds[0])
+    thicknesses, runs, tops, missing = [], [], [], []
+    for p in polygons:
+        x0,y0,x1,y1=p.bounds
+        thicknesses.append(x1-x0);runs.append(y1-y0)
+        # Straight fins have rectangular, constant XY sections up to z=24.
+        rectangle = md.Manifold.cube((x1-x0,y1-y0,CASE_SPEC['min_fin_top_z_mm']-base_top)).translate((x0,y0,base_top))
+        missing.append(max(0.0,(rectangle-solid).volume()))
+        tops.append(float(np.max(np.asarray(mesh.vertices)[
+            (np.asarray(mesh.vertices)[:,0] >= x0-1e-4)&(np.asarray(mesh.vertices)[:,0] <= x1+1e-4),2])))
+    gaps=[b.bounds[0]-a.bounds[2] for a,b in zip(polygons,polygons[1:])]
+    return {'fin_count':len(polygons),'fin_thicknesses_mm':thicknesses,'fin_gaps_mm':gaps,
+            'fin_runs_mm':runs,'fin_tops_mm':tops,'fin_extrusion_missing_volume_mm3':missing,
+            'fin_side_plane_count':2*len(polygons)}
+
+
+_geometric_hard_errors = hard_errors
+def hard_errors(m):
+    # Retain envelope, volume, shell, footprint, fin count/thickness/gap checks.
+    compatible = dict(m, base_x_edge_wall_area_mm2=float('inf'),
+                       base_y_edge_wall_area_mm2=float('inf'))
+    errors = _geometric_hard_errors(compatible)
+    for axis,(low,high,span) in enumerate(zip(m['bounds_min_mm'],m['bounds_max_mm'],m['bbox_mm'])):
+        if low < CASE_SPEC['envelope_min_mm'][axis]-1e-4 or high > CASE_SPEC['envelope_max_mm'][axis]+1e-4:
+            errors.append('bounds:outside_coordinate_envelope:'+str(axis))
+        if span < CASE_SPEC['min_bbox_mm'][axis]-1e-4:
+            errors.append('bounds:span_below_minimum:'+str(axis))
+    if any(v < minimum-1e-4 for v,minimum in zip(m['base_contact_span_mm'],CASE_SPEC['min_contact_span_mm'])):
+        errors.append('base_contact:span_below_minimum')
+    if any(t < CASE_SPEC['min_fin_thickness_mm']-1e-4 for t in m['fin_thicknesses_mm']):
+        errors.append('fin:thickness_below_1.5mm')
+    if any(g < CASE_SPEC['min_fin_gap_mm']-1e-4 for g in m['fin_gaps_mm']):
+        errors.append('fin:gap_below_3mm')
+    if m['base_prism_missing_volume_mm3'] > 0.02:
+        errors.append('base_thickness:missing_material_in_4mm_base_prism')
+    if any(run < CASE_SPEC['min_fin_run_mm']-1e-4 for run in m['fin_runs_mm']):
+        errors.append('fin:run_below_44mm')
+    if any(top < CASE_SPEC['min_fin_top_z_mm']-1e-4 for top in m['fin_tops_mm']):
+        errors.append('fin:top_below_24mm')
+    if any(v > 0.02 for v in m['fin_extrusion_missing_volume_mm3']):
+        errors.append('fin:not_straight_constant_section_or_not_joined_to_base')
+    return errors
 
 
 if __name__ == "__main__":

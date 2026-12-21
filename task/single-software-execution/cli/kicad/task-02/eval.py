@@ -38,6 +38,26 @@ def _check_close(actual, expected, rel_tol):
     return abs(float(actual) - expected) <= rel_tol * expected
 
 
+# KiCad 10 writes each item as a multi-line block with the net by name, e.g.
+# (segment (start x y) (end x y) (width w) (layer "F.Cu") (net "NAME") (uuid ...)),
+# and vias carry extra (capping ...)/(covering ...) fields. Read those too.
+SEG10_RE = re.compile(
+    r'\(segment\s+\(start\s+([-0-9.]+)\s+([-0-9.]+)\)\s+'
+    r'\(end\s+([-0-9.]+)\s+([-0-9.]+)\)\s+'
+    r'\(width\s+([-0-9.]+)\)\s+'
+    r'\(layer\s+"([^"]+)"\)\s+'
+    r'\(net\s+"([^"]*)"\)'
+)
+VIA10_RE = re.compile(
+    r'\(via\s+\(at\s+([-0-9.]+)\s+([-0-9.]+)\)\s+'
+    r'\(size\s+([-0-9.]+)\)\s+'
+    r'\(drill\s+([-0-9.]+)\)\s+'
+    r'\(layers\s+"([^"]+)"\s+"([^"]+)"\)'
+    r'((?:\s+\((?!net\b)[^()]*(?:\([^()]*\)[^()]*)*\))*)\s+'
+    r'\(net\s+"([^"]*)"\)'
+)
+
+
 def _load_board(text: str):
     net_map = {int(n): name for n, name in NET_RE.findall(text)}
     segments = []
@@ -66,6 +86,32 @@ def _load_board(text: str):
                 "layer2": m.group(6),
                 "net_id": int(m.group(7)),
                 "net_name": m.group(8) or net_map.get(int(m.group(7)), ""),
+            }
+        )
+    for m in SEG10_RE.finditer(text):
+        segments.append(
+            {
+                "x1": float(m.group(1)),
+                "y1": float(m.group(2)),
+                "x2": float(m.group(3)),
+                "y2": float(m.group(4)),
+                "width": float(m.group(5)),
+                "layer": m.group(6),
+                "net_id": None,
+                "net_name": m.group(7),
+            }
+        )
+    for m in VIA10_RE.finditer(text):
+        vias.append(
+            {
+                "x": float(m.group(1)),
+                "y": float(m.group(2)),
+                "size": float(m.group(3)),
+                "drill": float(m.group(4)),
+                "layer1": m.group(5),
+                "layer2": m.group(6),
+                "net_id": None,
+                "net_name": m.group(8),
             }
         )
     return net_map, segments, vias

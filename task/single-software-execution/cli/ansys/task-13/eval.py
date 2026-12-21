@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 import subprocess
 
@@ -19,16 +20,6 @@ def allsel(mapdl) -> None:
     mapdl.run("ALLSEL,ALL")
 
 
-def node_on_loaded_face(mapdl, tol: float = 1e-3) -> int:
-    allsel(mapdl)
-    mapdl.nsel("S", "LOC", "Y", 50.0 - tol, 50.0 + tol)
-    node = int(mapdl.get_value("NODE", 0, "NUM", "MIN"))
-    allsel(mapdl)
-    if node < 1:
-        raise RuntimeError("Loaded-end node not found.")
-    return node
-
-
 def sort_max(mapdl, item: str, comp: str = "") -> float:
     if comp:
         mapdl.run(f"NSORT,{item},{comp},0,1,ALL")
@@ -37,15 +28,29 @@ def sort_max(mapdl, item: str, comp: str = "") -> float:
     return float(mapdl.get_value("SORT", 0, "MAX"))
 
 
+def loaded_face_displacements(mapdl, tol: float = 1e-3):
+    allsel(mapdl)
+    mapdl.nsel("S", "LOC", "Y", 50.0 - tol, 50.0 + tol)
+    nodes = mapdl.mesh.nnum
+    if not len(nodes):
+        raise ValueError("Loaded-end nodes not found.")
+    values = [float(mapdl.get_value("NODE", int(node), "U", "Y")) for node in nodes]
+    allsel(mapdl)
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("Invalid loaded-end displacement.")
+    return min(values), max(values)
+
+
 def extract_predictions(mapdl) -> dict:
     mapdl.resume(DB_FILE.stem, "db")
     mapdl.post1()
     mapdl.file(RESULT_FILE.stem, RESULT_FILE.suffix.lstrip("."))
     mapdl.set("LAST")
 
-    loaded = node_on_loaded_face(mapdl)
+    low, high = loaded_face_displacements(mapdl)
     return {
-        "loaded_end_uy_mm": float(mapdl.get_value("NODE", loaded, "U", "Y")),
+        "loaded_end_min_uy_mm": low,
+        "loaded_end_max_uy_mm": high,
         "max_seqv_mpa": sort_max(mapdl, "S", "EQV"),
     }
 
@@ -125,8 +130,75 @@ def _check_bounds_from_instruction(mapdl, task_name: str) -> bool:
     return True
 
 
+def _material_properties_match(mapdl):
+    # Inspect the materials assigned to the modeled body, excluding support,
+    # contact and other auxiliary elements with their own material IDs.
+    mapdl.allsel()
+    mesh = mapdl.mesh
+    material_ids = {
+        int(material) for kind, material in zip(mesh.etype, mesh.material_type)
+        if int(kind) in {185}
+    }
+    if not material_ids:
+        return False
+    # Numerical tolerance covers input/storage precision in the stated units.
+    requirements = (
+        (("EX",), (210000.0,)),
+        (("PRXY", "NUXY"), (0.3,)),
+    )
+    for material_id in material_ids:
+        # When MAPDL exposes a bilinear constitutive law, check both constants.
+        # Other elastic-perfectly-plastic formulations have different table layouts.
+        for law in ("BISO", "BKIN"):
+            try:
+                yield_stress = float(mapdl.get_value("PLASTIC", material_id, "TEMP", 20, "CONST", 1, law))
+                tangent = float(mapdl.get_value("PLASTIC", material_id, "TEMP", 20, "CONST", 2, law))
+            except (RuntimeError, TypeError, ValueError):
+                continue
+            if yield_stress > 0 and (
+                not math.isclose(yield_stress, 250.0, rel_tol=1e-4) or abs(tangent) > 1e-6
+            ):
+                return False
+        for labels, targets in requirements:
+            actual = None
+            for label in labels:
+                try:
+                    value = float(mapdl.get_value(label, material_id, "TEMP", 20))
+                except (RuntimeError, ValueError, TypeError):
+                    continue
+                if abs(value) > 1.0e-3:
+                    actual = value
+                    break
+            # MAPDL also supports an isotropic elastic table instead of MP data.
+            if actual is None and labels[0] in {"EX", "PRXY"}:
+                index = 1 if labels[0] == "EX" else 2
+                try:
+                    actual = float(mapdl.get_value(
+                        "ELASTIC", material_id, "TEMP", 20, "CONST", index, "ISOT"
+                    ))
+                except (RuntimeError, ValueError, TypeError):
+                    return False
+            if actual is None or not any(math.isclose(actual, target, rel_tol=1e-4) for target in targets):
+                return False
+    return True
+
+
+def solution_matches_instruction(pred: dict) -> bool:
+    if not all(math.isfinite(float(value)) for value in pred.values()):
+        return False
+    return all(math.isclose(pred[key], 2.0, abs_tol=1e-4)
+               for key in ("loaded_end_min_uy_mm", "loaded_end_max_uy_mm"))
+
+
 def passes_process_checks(mapdl, pred: dict, task_name: str) -> bool:
+    if not solution_matches_instruction(pred):
+        return False
     mapdl.resume(DB_FILE.stem, "db")
+    mapdl.finish()
+    mapdl.prep7()
+    if not _material_properties_match(mapdl):
+        return False
+    mapdl.finish()
     if not _check_bounds_from_instruction(mapdl, task_name):
         return False
 
@@ -162,11 +234,36 @@ def passes_process_checks(mapdl, pred: dict, task_name: str) -> bool:
 
     return True
 
+def result_material_conflicts(path: Path) -> bool:
+    """Prove a saved material contradicts the task when scalar MP records suffice.
+
+    A missing reader, a table-based material, or an older record format leaves
+    the decision to the original MAPDL model and solution checks.
+    """
+    try:
+        from ansys.mapdl.reader import read_binary
+
+        result = read_binary(str(path))
+        values = [row.get("EX") for row in result.materials.values()]
+        if not values or any(not isinstance(v, (float, int)) for v in values):
+            return False
+        targets = (210000.0,)
+        # Ignore unused materials: reject here only if no material definition
+        # in the result can supply the required scalar property.
+        return all(not any(math.isclose(v, target, rel_tol=1e-4) for target in targets)
+                   for v in values)
+    except Exception:
+        return False
+
+
 def evaluate() -> bool:
-    _kill_ansys_related()
     if any(not is_nonempty_file(p) for p in REQUIRED_FILES):
         return False
 
+    if result_material_conflicts(RESULT_FILE):
+        return False
+
+    _kill_ansys_related()
     mapdl = None
     ok = False
     try:

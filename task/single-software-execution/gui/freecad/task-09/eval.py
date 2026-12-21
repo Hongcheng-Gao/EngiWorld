@@ -243,12 +243,16 @@ def _feature_check(solids):
         ]
         return all(not _inside(solid, point) for point in voids) and all(_inside(solid, point) for point in material)
     if TASK_NUMBER == 9:
+        # The task does not say which side the vertical leg is on, so accept the rib or its mirror in X.
         for center_x in (35.0, 70.0, 105.0):
-            material = [(center_x, 15.0, 14.0), (center_x - 11.0, 15.0, 35.0), (center_x + 11.0, 15.0, 8.5)]
-            voids = [(center_x, 11.8, 14.0), (center_x, 18.2, 14.0), (center_x + 11.0, 15.0, 12.0)]
-            if not all(_inside(solid, point) for point in material):
-                return False
-            if not all(not _inside(solid, point) for point in voids):
+            ok_side = False
+            for side in (-1.0, 1.0):
+                material = [(center_x, 15.0, 14.0), (center_x + side * 11.0, 15.0, 35.0), (center_x - side * 11.0, 15.0, 8.5)]
+                voids = [(center_x, 11.8, 14.0), (center_x, 18.2, 14.0), (center_x - side * 11.0, 15.0, 12.0)]
+                if all(_inside(solid, point) for point in material) and all(not _inside(solid, point) for point in voids):
+                    ok_side = True
+                    break
+            if not ok_side:
                 return False
         return True
     if TASK_NUMBER == 10:

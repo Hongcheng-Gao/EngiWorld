@@ -6,6 +6,7 @@ import importlib.util
 import io
 import os
 import shutil
+import struct
 import sys
 import zlib
 from pathlib import Path
@@ -119,7 +120,7 @@ def check_no_gui_bypass(root):
 
 ORCAD_CAPTURE_PATH = os.environ.get("ENGIWORLD_ORCAD_CAPTURE_EXE", r"C:\Cadence\SPB_24.1\tools\bin\capture.exe")
 
-BUNDLE = {'_common/README.md': 'eNqtVMtqGzEU3Rv8Dxey6AM/2u1kUYLdQCElIQ6EUhdLnrn2qJZ1FT08NWTRj+gX9kt6pRm7bmi7ihaDfXWf55yrMxCLkrZbMmMBP7//AF9LhxXgTuoogyIDVsftUpl1v9fvvd+h20OQfvPCg0hOI7sXbNAbD4Eg1AguGsPucO0mF1OYSBuiQ9gpCaEhWCmNHmp0WKSEj3DJBvjjPMItPbU9/3lMxYdPD/zF9vynLS4acht0o1BqcZhck1kPtdoxBXel5r9kGVQZoJGhrBk5sWijFg8RI47FADxFV/KNNHsQr9tsX2kJlSNrOY8yA9jSDjNBoiLDUV0DTNVCmUXZcpSpfISbfaiZ9hq1RXcOjVMhxTKzKevd5GrAzajgYUUum1kTlSpDpjbVkFxWuv9D3++dncEsSBeihZdkSgSudlSLR+9Ze6+SoxCi32uHhGkx1lRKnTAYkytlNU5i9OODiH9D2u8VBZq1YouuiqK9KAqfanZJ+71PFFnxFHXFJRHE52MEtAFfIAdgdd4ykIT97yZOqREMfIZnwp1JU8G9MhU1I7hCucPjpGTRjDo8brvNYYoOO9atWIeDpQadZ2Z4umkxl0aWZCo5t5myEX5LCM2Pzc1zc/PcXP4O37yddxmB509csL+VoZ4HmlMMNoZFpdwRnzvu/xCwRoNOJi1I8FupddICLDUtB5An9qBCp40BpImtU4Z1Im4uZjMBYxCXFx+uBDQq1FBhkEr7w+j39Z7Ttvi1qudS/Eok8RvQMpoW+wNsSSw8pX6X4jtjnt/hQ1QuNzmRFSZhXW+C5Jxr5oN1XVIiO5E64N/Gx2121qpE45GVhrxtKb0y7MXx7Sw1h3n4OBter1bsOvRhz2pf8/RSp3QBRzCzqiWQNS3BYNPvWUe8mz4nPHlTmyy5JUI00cul3oPX1ORC7VWtQhbPSVtul3PkB1htudw0LXgql14K3k3G3/D6JfWcPCNsQ2cd8pezqAp9QMsTM3+0ym8Lc/ALEa7kpw==', '_common/run_in_capture.py': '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', '_common/worker.tcl': 'eNqtVttuGzcQfTfgf5is5MAu7JWToi9boECRFEgLJC5sA3mQFg61O2vR4pJbkmtFMAT0I/qF/ZLOcKlrLNsoohdJvJw5M3Nmhr3ed/wcHvRgZuwUbeoLBfDv3/8A4L1QrfDS6LgHypgG/ER4sK12ILWTJYLQYBrU8E40vrUIDp2jS4TJsB/MDLwB1GKsEKSHY6PVHDRi6XhjjFAajWB0gdCQkR2Yk4xRAN6kcOWF9fA+GxlbiHLkjVFuNJZ6FK+k+BXhWJlbYgaygkpa58HLGk/SDuRtChdM1U8QrsnRd6auhS7hs9Ql8TyO32e/7Ows7/+Ywp/CeYycwseZ1hL199lAmUIoDtUgEBx44aZucFMQlNGDdXw3LmcZ6ltJW6rMsu5Eljn2M4bvgsNC0dZS354G3jEXjVHKwRNmu3M3f7XYIicT7ZwB31JgC6NLlwL8qufwQ8h4JSk5lWnJY7JB0ZcuOlbCccyz9A7MTIMWNbpGFMhwlbF01qigkxMQHYCG2tzTVcovU04HnOIBuHZcSkuGr2lxCe8KKxtPIAxnCdmQuXGgY2FmpSfPg23yoJSFhz+uLj7BWBRThi+lmwIJUkAj/ARMtaTJaMXEGMfXj1nLaTOHqTYzB7PgIt0mQU9Dbvn09Tq45H2JSo7RCo+k1lpqWQuVAWhD0vV87JR/41ePVgtFP7A4hbvWceLgS+fcF+bTOrRnrm0aJclbVp3sBBizuhJ8Y01Bmo/hoZwqtAy2JH8CbmJaVUJFtcOVFArJW7K5CqPj9YlwIXCe8kDRQFWxi9+3XxwerGQQGsVjSoaHwwMW+b2wMlR/0OINSQCSl+k22QFgGYX7LwUIwttFWQYe4Hxnx8tielM7bjc/ndPmgh3lvDxRqPCw+MbRaKFbpU700I8rq6P8aVrKVzIarpCj/HIQyqIo50ucZH3HImlFd/8X+8K7J2rdcij1espR7O/c2NzavuTQr8L2plvazz6EBcufYSZ8MeEra0PRFe5eLwgvjZvnorvJ7Px5ZoRokdhwzSTPMmCazzLYVc//ygqL5NWGSmKiIRBc+nlnxg6GyhlS3fBWmTGcaUPjpVGCesqZnzfUNWEY0nhnaKm/UXGh0Sd5nsdcG5JYMWFM6AfgDWWyMa7viOWFVOFQvn2EEl03MCyoEKcMWFMjjv/ikMnhLK4nRx+yo4/Z0VWSv6QCRsN+QM+Xsc6gz4ySbQa2IIOssk32/GkbRSNPQe+cAibpGRDH9I4XC0BrN/53tVosduH2EwX47fLy4pKbeiBIPAky2b7eg8/Uj8NTKaXdrtA0DY/lhOQs8Lzzq84fh1tBc9Sm22jsOKFQpp23rPtaUJ0kIb+QsIFksaWCVdsMDPP8W7iqhGF4xPUD8Cx/xP0+HeLt7S1Kt0Pe2wjq+mcPPpIDKxfZJ34JpNtZLKkcnyK8Ph1z3QWQRjRSUFlhnNmAsthz1mLQ8/JsUP3mhfglKprn0F/OgU46e1tDHhtID36vyEd6NQRb9G3xLL5vTnmu3/P7iQriHrVEetGR/6y0odQVvyHIiHvcShR/Dq9fw6v+U0dWkt0vVWVEiWVKDw6lnhpo4VV+K3XaNcj/AKnJ1W8=', 'eval_inner.py': 'eNqNV21v2zYQ/q5fceUMRBoctc32YTDgAZmbtcPy4rVpscE1FEambdWSqJG008I1sB+xX7hfsoekZMlpmzZAU/F47/fcHcMYExuex9UHmktFhuvV8Q8n9N8//9ILYYSSC1EKudb0x+vTZ8nV+PRiTBVPV3wh4iB4I1Q2z4Qms+SGbuTaVGuTzDL1OF1rI4v46vyXm0FA9D2lsjQ8KzVxGnt5KnkhZnTUaj5ynE5XbYOWXNPNxTo3WZWL4zFXZi9+/aESNzSkowNHjwLGWDBXsqAkma/NWokkoayoJER5WUrDTSZLHQQ17Z2WZfOtP2gvWnGzzLPbRm6MYxC8OHt5Bnv2EEJ3lkNzFCuhZb4RYRRXXInSBKOri4urSzBa/ppIj4klqSwKWbIgm5M2KvR8EcElykprO7Zmbbpof4qRMqFM+KTflYm8l2pdJlmZpLyyYTbOHlL7pASfJRuhZllqoPk7GPybD+jsxycnQXD25/hsdH32LBmfjn4/fW7jY21BWHt//dfYXR4kmwVBMBNzSiyGEpPmocxvBy5DfQIa/GdExz9b731kSsCtkua2TFoYQpoTGykR20I65jqppM7eh9HOM0CPu1ubT++00BrVpN5g8OxWvvKnBFztKWg/6dgsM029WsprAB4A74nlwqeY1lRFoFyn+QuRV0Il+oKvxOiVUVm5CByLSmmScpMuabulOhCaNLrpuTDnngBVvSbIKYw7g1Pa7UgoNbVo2G570Pbxo+OjIbJ8+fr8nIFju/VogPr5jCayEojVJuRu6i7QbogHV2y7ffuWyRV+DeY816KPL1Qe4LYk/LOqc8lnA+rBLgg75NDqSHOphVXSKU+w2wVBpWRKg8E7oVM4op07Tfkm2qWCCl6Byt7ih5H7b//J9gRmQ+m5mH3uqtUCKc8zbXy6q98AKuTK+ngp7uoO147aJMwzgskzX4r3ppkEe5a7JZrSprOiR5/PIgaQLwljPoNgRakuMYqoh6mw5yscJDoAANcIc8OMllyNbU1LGNzzm/t6P4GIN3Q2n4vUZBsxVrLycHrD87VopL886hiwAysWNq2FojKw6I4OR48AJF+n5vZrUZi6LFZFzisAbObL4xFlZ3QNoEkNhV5ZTHG0ADPw6/4tjE476PqGqsH8PkszkWPAJHAa3XOIA6/B+rpvspeikBth+8xCJzgM9SVUcS1O83yERjBihni1x98nvfTZPjJq7dqo3kXaRzqZvJMY1z2XpD5CndpQ2yayc81PRTcU/U7UYbsb3Ti0w9jPw/ai2S0d1na7OF4O+A67Elgr7aZldQO7LTCkLRzXmg3oVzcPiLVyINpt0jG0azBktxHMxOI9ulOHkXeyVTyppwrgOMQQLzJUolwMaAuhuuSdKe9lPLqaFeQXo9uIWYmSljxn9tRJV2yXsleGpQKJdsHATL9R5ZMiV2A4XHohOPdcfTJZgW1lEj18+tOTqBupXD0YH7uTagXQ1Qq+FJ6LzjrR2bThgY8wtyGsnktZCsI7y9rexAthQmCNfS3JTeYwt6VCqjcPJ9ohc9job9DL+jSZRkHXyP7KmrFSXn4u1xgCQ+dsTVDoYYDe8rS+IqjK27BTgkV2c91/T7TcXc3VAfUWwa66VXFsX8lJ80Dc3re4a1U8VC+Ycjw+ADvIkCDGotgutiqM7AI5ePx8oz9WE6ErCjvRBrSAL9vW0JG9PooeqV2f7jjehdsDG6A/WNm2cNoX7Roj6uAmXYp05e8me00PZstnqt9h/vIOslPlwOFdLTgNPuOxfdokicUGXuD2VZMkBf4ESBLmc9k8ytUCj2Tt48BzYrinxKdqsS7wfB7bk2qGYBXz2Szh9V3YnWs1h3INAEanxrLqWtgO2YO5bO/iziD0HYS9bEI7hOLZuqh0qPqA/wzWhid9EqW2f1VwnWbZ0A3XKNo/2jE38Vq38FJN/6FWEQmw0dMo+B8ZWUii'}
+BUNDLE = {'_common/README.md': 'eNqtVMtqGzEU3Rv8Dxey6AM/2u1kUYLdQCElIQ6EUhdLnrn2qJZ1FT08NWTRj+gX9kt6pRm7bmi7ihaDfXWf55yrMxCLkrZbMmMBP7//AF9LhxXgTuoogyIDVsftUpl1v9fvvd+h20OQfvPCg0hOI7sXbNAbD4Eg1AguGsPucO0mF1OYSBuiQ9gpCaEhWCmNHmp0WKSEj3DJBvjjPMItPbU9/3lMxYdPD/zF9vynLS4acht0o1BqcZhck1kPtdoxBXel5r9kGVQZoJGhrBk5sWijFg8RI47FADxFV/KNNHsQr9tsX2kJlSNrOY8yA9jSDjNBoiLDUV0DTNVCmUXZcpSpfISbfaiZ9hq1RXcOjVMhxTKzKevd5GrAzajgYUUum1kTlSpDpjbVkFxWuv9D3++dncEsSBeihZdkSgSudlSLR+9Ze6+SoxCi32uHhGkx1lRKnTAYkytlNU5i9OODiH9D2u8VBZq1YouuiqK9KAqfanZJ+71PFFnxFHXFJRHE52MEtAFfIAdgdd4ykIT97yZOqREMfIZnwp1JU8G9MhU1I7hCucPjpGTRjDo8brvNYYoOO9atWIeDpQadZ2Z4umkxl0aWZCo5t5myEX5LCM2Pzc1zc/PcXP4O37yddxmB509csL+VoZ4HmlMMNoZFpdwRnzvu/xCwRoNOJi1I8FupddICLDUtB5An9qBCp40BpImtU4Z1Im4uZjMBYxCXFx+uBDQq1FBhkEr7w+j39Z7Ttvi1qudS/Eok8RvQMpoW+wNsSSw8pX6X4jtjnt/hQ1QuNzmRFSZhXW+C5Jxr5oN1XVIiO5E64N/Gx2121qpE45GVhrxtKb0y7MXx7Sw1h3n4OBter1bsOvRhz2pf8/RSp3QBRzCzqiWQNS3BYNPvWUe8mz4nPHlTmyy5JUI00cul3oPX1ORC7VWtQhbPSVtul3PkB1htudw0LXgql14K3k3G3/D6JfWcPCNsQ2cd8pezqAp9QMsTM3+0ym8Lc/ALEa7kpw==', '_common/run_in_capture.py': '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', '_common/worker.tcl': 'eNqtVttuGzcQfTfgf5is5MAu7JWToi9boECRFEgLJC5sA3mQFg61O2vR4pJbkmtFMAT0I/qF/ZLOcKlrLNsoohdJvJw5M3Nmhr3ed/wcHvRgZuwUbeoLBfDv3/8A4L1QrfDS6LgHypgG/ER4sK12ILWTJYLQYBrU8E40vrUIDp2jS4TJsB/MDLwB1GKsEKSHY6PVHDRi6XhjjFAajWB0gdCQkR2Yk4xRAN6kcOWF9fA+GxlbiHLkjVFuNJZ6FK+k+BXhWJlbYgaygkpa58HLGk/SDuRtChdM1U8QrsnRd6auhS7hs9Ql8TyO32e/7Ows7/+Ywp/CeYycwseZ1hL199lAmUIoDtUgEBx44aZucFMQlNGDdXw3LmcZ6ltJW6rMsu5Eljn2M4bvgsNC0dZS354G3jEXjVHKwRNmu3M3f7XYIicT7ZwB31JgC6NLlwL8qufwQ8h4JSk5lWnJY7JB0ZcuOlbCccyz9A7MTIMWNbpGFMhwlbF01qigkxMQHYCG2tzTVcovU04HnOIBuHZcSkuGr2lxCe8KKxtPIAxnCdmQuXGgY2FmpSfPg23yoJSFhz+uLj7BWBRThi+lmwIJUkAj/ARMtaTJaMXEGMfXj1nLaTOHqTYzB7PgIt0mQU9Dbvn09Tq45H2JSo7RCo+k1lpqWQuVAWhD0vV87JR/41ePVgtFP7A4hbvWceLgS+fcF+bTOrRnrm0aJclbVp3sBBizuhJ8Y01Bmo/hoZwqtAy2JH8CbmJaVUJFtcOVFArJW7K5CqPj9YlwIXCe8kDRQFWxi9+3XxwerGQQGsVjSoaHwwMW+b2wMlR/0OINSQCSl+k22QFgGYX7LwUIwttFWQYe4Hxnx8tielM7bjc/ndPmgh3lvDxRqPCw+MbRaKFbpU700I8rq6P8aVrKVzIarpCj/HIQyqIo50ucZH3HImlFd/8X+8K7J2rdcij1espR7O/c2NzavuTQr8L2plvazz6EBcufYSZ8MeEra0PRFe5eLwgvjZvnorvJ7Px5ZoRokdhwzSTPMmCazzLYVc//ygqL5NWGSmKiIRBc+nlnxg6GyhlS3fBWmTGcaUPjpVGCesqZnzfUNWEY0nhnaKm/UXGh0Sd5nsdcG5JYMWFM6AfgDWWyMa7viOWFVOFQvn2EEl03MCyoEKcMWFMjjv/ikMnhLK4nRx+yo4/Z0VWSv6QCRsN+QM+Xsc6gz4ySbQa2IIOssk32/GkbRSNPQe+cAibpGRDH9I4XC0BrN/53tVosduH2EwX47fLy4pKbeiBIPAky2b7eg8/Uj8NTKaXdrtA0DY/lhOQs8Lzzq84fh1tBc9Sm22jsOKFQpp23rPtaUJ0kIb+QsIFksaWCVdsMDPP8W7iqhGF4xPUD8Cx/xP0+HeLt7S1Kt0Pe2wjq+mcPPpIDKxfZJ34JpNtZLKkcnyK8Ph1z3QWQRjRSUFlhnNmAsthz1mLQ8/JsUP3mhfglKprn0F/OgU46e1tDHhtID36vyEd6NQRb9G3xLL5vTnmu3/P7iQriHrVEetGR/6y0odQVvyHIiHvcShR/Dq9fw6v+U0dWkt0vVWVEiWVKDw6lnhpo4VV+K3XaNcj/AKnJ1W8=', 'eval_inner.py': 'eNqNV+tu2zYU/q+nOOUMRBoc9bL9GAx4Q5ZmS7FcvDYdNriGwsq0rVoSNZJOUrgG9hB7wj3JPpKSJaVt2gBNRPJcv3MtY0zc8Dyu3tNCKjJcrw+/e0b//fMvnQojlFyKUsiNpt9fHz1PLidH5xOqeLrmSxEHwR9CZYtMaDIrbuhabky1Mck8U4/TjTayiC/Pfr4eBUTfUipLw7NSE6eJ56eSF2JOB63kA0fpZNU6aMU1XZ9vcpNVuTiccGX27FfvK3FNYzroGXoQMMaChZIFJcliYzZKJAllRSXBystSGm4yWeogqO/eaVk23/q99qwVN6s8e9vwTXAMgtOTlyfQZw8hZGc5JEexElrmNyKM4oorUZrg+PL8/PIChJa+vqTHxJJUFoUsWZAtSBsVerqIYBJlpdUdW7UWLtqfYkAmlAmfDLs8kbdSbcokK5OUV9bNxtj+7ZCU4PPkRqh5lhpI/gYK/+YjOvn+ybMgOPlzcnJ8dfI8mRwd/3b0q/WPtQFh7fvVXxP32AObBUEwFwtKbA4lJs1Dmb8dOYSGhGzwnxEd/mit954pAbNKWtgwaWEIMCfWUyK2BXfMdVJJnd2F0c4TQI5725iP37TQGtGkwWj0/K185U8JqNpT0H7SoVllmgY1l5eAfEB6Ty0VPsWsvlWEm6s0PxV5JVSiz/laHL8yKiuXgSNRKU1TbtIVbbdUO0LTRjb9KsyZv4CoQePkDMqdwhntdiSUmtls2G4HkPbhg6OjMVC+eH12xkCx3fpsgPjFnKayEvDVAnI7cw8oN/iDJ7bdvnnD5Bq/RgueazHEFyKP5LZX+GdF55LPRzSAXlzsgKGVkeZSCyukE55gtwuCSsmURqN3QqcwRDtzmvBNtYOCCl7hlr3BDyP3Z//J9hfMujJwPnvsqvUSkOeZNh7u6gWSClhZGy/EbV3h2t02gHlCEHniC3Fnmk6wJ7ldoSgtnBU9+jSKaEA+JIx5BEGKUF2gFdEAXWFPV7iU6CQAqI7RN8zxiquJjWkJhXv6ojIQ6Y4uoI/6ubFCtcJyeqFPZbHvqb1cmHl8G2FTcVcp64pl/Ql11/IxGt2vw93Og2v157xCmsw9yD4vbKet02BaB3RQFjMcbZoYNNL7rzBh1smRr8Ae6vcuz0UO8xIAiBroR9NLsLbuS+WlKOSNsNViEyDow/4SorgWR3l+jHQ2Yg7stc+ijyrik9Vg1MYVQz1RtPd0On0n0XQHDqQhXJ1ZV9tSsN3J9zbX2vxk02E74VxTsy3Vd7X2oZkQHdJ2RjhajiQcdzkwHNp5yeoydL18TFsYrjUb0S+uqom1fLi0M6GjaNckoJ0pUBOLO9SYDiNvZCt4WvcGNoOKBSsyRKJcjmgLpjrknV7teXx2NYPEjzc317ISIS15zuypA1dsR6sXhtEAjnZMQM2wEeVBkWsQ9EdXCMo91ZBMViDXTaLHT394EnU9lesH/WO3Uq2RdLWAz7nnvLNGdOZl2LMR6m4IA+RCloKwLVndN/FSmBC5xr4EcoMcuq9UgPrmYaBdZo4b+U32siFNZ1HQVbJ/smosl+dfyA2awNgZW18o1DCS3tK0tsKpyuuwXYJFdv7c3wpa6q7kqnf7Fs6uu1FxZF/ApFnztvc17loRD8ULqhyNd8A2MgDEWBTb8VSFkR0DvRXmK+2xkghVUdiONqIlbNm2ig7s80H0SO2GdMux3W17OnD/YGTbwGkftCu0qN5LuhLp2r9N95IeRMsjNewQf35ptl2lZ/CuZpwFn7DYLihJYnMDe7TdTZKkwCKfJMxj2azWaolVV3s/sBSM9zfxkVpuCizBE3tSTROsYj6fJ7x+C7t9raZQrgBA6MRYUl0z2ybb68v2Le40Ql9B2FBMaJtQPN8UlQ7VEOk/h7bxsyGJUtv/G3CdZtnYNdco2q/e6JvYuW16qab+EKuIBMjoaRT8D9qINsM='}
 CALL_FUNC = 'eval_outputs'
 CALL_ARGS = ['__DESKTOP_DIR__']
 INIT_MAP = [('CUSTOM.OLB', r'C:\Users\user\Desktop\CUSTOM.OLB')]
@@ -253,9 +254,226 @@ def _suppress_output():
             os.close(old_stdout_fd)
             os.close(old_stderr_fd)
 
+class CaptureStorage:
+    """Read directory-linked streams from an OLE compound file (MS-CFB)."""
+
+    END = 0xFFFFFFFE
+    FREE = 0xFFFFFFFF
+
+    def __init__(self, path):
+        self.data = path.read_bytes()
+        if self.data[:8] != bytes.fromhex("D0CF11E0A1B11AE1"):
+            raise ValueError("not a compound document")
+        version, order, shift, mini_shift = struct.unpack_from("<4H", self.data, 26)
+        if (version, shift) not in {(3, 9), (4, 12)} or (order, mini_shift) != (0xFFFE, 6):
+            raise ValueError("unsupported compound document")
+        self.sector_size = 1 << shift
+        fat_count, directory = struct.unpack_from("<2I", self.data, 44)
+        self.cutoff, mini_start, _, difat, difat_count = struct.unpack_from("<5I", self.data, 56)
+        fat_ids = list(struct.unpack_from("<109I", self.data, 76))
+        seen = set()
+        for _ in range(difat_count):
+            if difat in seen:
+                raise ValueError("cyclic DIFAT")
+            seen.add(difat)
+            ids = self._words(self._sector(difat))
+            fat_ids.extend(ids[:-1])
+            difat = ids[-1]
+        fat_ids = [idx for idx in fat_ids if idx != self.FREE]
+        if len(fat_ids) != fat_count:
+            raise ValueError("invalid FAT count")
+        self.fat = self._words(b"".join(self._sector(idx) for idx in fat_ids))
+        table = self._chain(directory, self.fat, self._sector)
+        entries = [table[n:n + 128] for n in range(0, len(table), 128)]
+        if entries[0][66] != 5:
+            raise ValueError("missing root storage")
+        def extent(entry):
+            start, size = struct.unpack_from("<IQ", entry, 116)
+            return start, size if version == 4 else size & 0xFFFFFFFF
+        root, size = extent(entries[0])
+        self.mini = self._chain(root, self.fat, self._sector)[:size]
+        self.minifat = self._words(self._chain(mini_start, self.fat, self._sector))
+        self.streams = {}
+        pending = [((), struct.unpack_from("<I", entries[0], 76)[0])]
+        used = set()
+        while pending:
+            parent, idx = pending.pop()
+            if idx == self.FREE:
+                continue
+            if idx in used or idx >= len(entries):
+                raise ValueError("invalid directory tree")
+            used.add(idx)
+            ent = entries[idx]
+            name_size = struct.unpack_from("<H", ent, 64)[0]
+            if not 2 <= name_size <= 64 or name_size % 2:
+                raise ValueError("invalid directory name")
+            name = ent[:name_size - 2].decode("utf-16le")
+            key = parent + (name,)
+            left, right, child = struct.unpack_from("<3I", ent, 68)
+            pending.extend([(parent, left), (parent, right)])
+            if ent[66] == 1:
+                pending.append((key, child))
+            elif ent[66] == 2:
+                self.streams[key] = extent(ent)
+
+    @staticmethod
+    def _words(data):
+        return struct.unpack("<%dI" % (len(data) // 4), data)
+
+    def _sector(self, index):
+        start = (index + 1) * self.sector_size
+        block = self.data[start:start + self.sector_size]
+        if len(block) != self.sector_size:
+            raise ValueError("truncated sector")
+        return block
+
+    def _chain(self, index, fat, read):
+        chunks = []
+        visited = set()
+        while index != self.END:
+            if index >= len(fat) or index in visited:
+                raise ValueError("invalid sector chain")
+            visited.add(index)
+            chunks.append(read(index))
+            index = fat[index]
+        return b"".join(chunks)
+
+    def read(self, *path):
+        index, size = self.streams[path]
+        if size < self.cutoff:
+            data = self._chain(index, self.minifat, lambda n: self.mini[64*n:64*n + 64])
+        else:
+            data = self._chain(index, self.fat, self._sector)
+        if len(data) < size:
+            raise ValueError("truncated stream")
+        return data[:size]
+
+
+class CaptureRecord:
+    """Cursor over Capture's v3 length-delimited strings and framed records."""
+
+    def __init__(self, data, start=0):
+        self.data = data
+        self.pos = start
+
+    def take(self, size):
+        end = self.pos + size
+        if end > len(self.data):
+            raise ValueError("truncated Capture record")
+        start, self.pos = self.pos, end
+        return self.data[start:end]
+
+    def uint(self, size):
+        return int.from_bytes(self.take(size), "little")
+
+    def string(self):
+        data = self.take(self.uint(2))
+        if self.uint(1) != 0:
+            raise ValueError("unterminated Capture string")
+        return data.decode("latin-1")
+
+    def record(self, kind, prefixes):
+        start = self.pos
+        end = None
+        for _ in range(prefixes):
+            if self.uint(1) != kind:
+                raise ValueError("unexpected Capture record")
+            length = self.uint(4)
+            if self.uint(4) != 0:
+                raise ValueError("invalid record padding")
+            stop = self.pos + length
+            if stop > (end if end is not None else len(self.data)):
+                raise ValueError("record outside parent")
+            if end is None:
+                end = stop
+        if self.uint(1) != kind:
+            raise ValueError("unexpected property owner")
+        count = int.from_bytes(self.take(2), "little", signed=True)
+        pairs = [(self.uint(4), self.uint(4)) for _ in range(max(0, count))]
+        if self.take(4) != bytes.fromhex("ff e4 5c 39"):
+            raise ValueError("invalid Capture record preamble")
+        self.take(self.uint(4))
+        if self.pos > end or end <= start:
+            raise ValueError("invalid Capture record length")
+        return end, pairs
+
+    def library_strings(self, signature):
+        if not self.take(32).rstrip(b" \0") == signature or self.uint(2) != 3:
+            raise ValueError("unsupported Capture library version")
+        self.take(14)
+        fonts = self.uint(2)
+        if fonts == 0:
+            raise ValueError("invalid font table")
+        self.take(60 * (fonts - 1))
+        self.take(2 * self.uint(2) + 8)
+        for _ in range(8):
+            self.string()
+        self.take(156)  # Capture page settings
+        return [self.string() for _ in range(self.uint(4))]
+
+
+def _read_package_types(storage, required):
+    strings = CaptureRecord(storage.read("Library")).library_strings(b"OrCAD Windows Library")
+    index = CaptureRecord(storage.read("Packages Directory"), 4)
+    names = set()
+    for _ in range(index.uint(2)):
+        name = index.string()
+        if index.uint(2) != 31 or name in names:
+            raise ValueError("invalid Packages Directory")
+        names.add(name)
+        index.take(20)
+    if not set(required) <= names:
+        return False
+    needs_native = False
+    for name, expected in required.items():
+        pkg = CaptureRecord(storage.read("Packages", name))
+        cells = pkg.uint(2)
+        for _ in range(cells):
+            cell_end, _ = pkg.record(6, 3)
+            pkg.pos = cell_end
+            for _ in range(pkg.uint(2)):
+                symbol_end, _ = pkg.record(24, 5)
+                pkg.pos = symbol_end
+        end, pairs = pkg.record(31, 3)
+        if pkg.string() != name or end != len(pkg.data):
+            raise ValueError("invalid package identity or extent")
+        for _ in range(4):  # source library, reference designator, reserved, footprint
+            pkg.string()
+        for _ in range(pkg.uint(2)):
+            device_end, _ = pkg.record(32, 2)
+            pkg.pos = device_end
+        # The real package type is Capture's intrinsic setting (DboPackage::IsHomogeneous),
+        # not the free-text "Multiple-Part Package Type" property. A heterogeneous package
+        # stores one cell per part; a homogeneous one stores at most one shared cell.
+        if cells == 1 and expected == "Heterogeneous":
+            # One stored cell cannot tell a one-part heterogeneous package from a
+            # homogeneous one; let the native object model decide.
+            raise ValueError("package needs native type resolution")
+        actual = "Heterogeneous" if cells > 1 else "Homogeneous"
+        if actual != expected:
+            return False
+    if needs_native:
+        raise ValueError("package needs native type resolution")
+    return True
+
+
 def _run() -> bool:
     if not check_no_gui_bypass(DESKTOP):
         return False
+
+    # Read the submitted file itself. Unsupported Capture dialects continue through
+    # the original native object-model evaluator below.
+    submitted = DESKTOP / "custom.OLB"
+    if not submitted.is_file():
+        # Windows task artifacts are case-insensitive, including archived submissions.
+        matches = [p for p in DESKTOP.iterdir() if p.is_file() and p.name.casefold() == submitted.name.casefold()]
+        if len(matches) != 1:
+            return False
+        submitted = matches[0]
+    try:
+        return _read_package_types(CaptureStorage(submitted), {'QUAD_OPAMP': 'Heterogeneous'})
+    except (ValueError, IndexError, KeyError, OSError, struct.error):
+        pass
 
     import uuid
 

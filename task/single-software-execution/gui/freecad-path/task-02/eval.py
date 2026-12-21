@@ -24,7 +24,11 @@ TARGET = Path(os.environ.get("ENGIWORLD_EVAL_TARGET", "/home/user/Desktop"))
 STEP_NAME = "outer_plate.step"
 FCSTD_NAME = "task-2.FCStd"
 NC_NAME = "task-2.nc"
-EXPECTED_STEP_SHA256 = '569f0f591448bf401d37e5ef41d4211656d2662d8c1a0bcd563fe83b680f37d1'
+EXPECTED_STEP_SHA256 = '569f0f591448bf401d37e5ef41d4211656d2662d8c1a0bcd563fe83b680f37d1'  # published (LF) init STEP
+EXPECTED_STEP_HASHES = {
+    "072ddd353027f0fab9d28ef85f054d4b99626c8ba8b3c01fe17e784d7c8add00",  # CRLF
+    "569f0f591448bf401d37e5ef41d4211656d2662d8c1a0bcd563fe83b680f37d1",  # LF
+}
 FORBIDDEN_EXTENSIONS = {
     ".py", ".pyw", ".pyc", ".pyo", ".ipynb", ".sh", ".bash", ".zsh",
     ".bat", ".cmd", ".ps1", ".vbs", ".js", ".mjs", ".ts", ".rb",
@@ -354,6 +358,43 @@ def code_signature(path):
 def integral(value):
     rounded = round(value)
     return int(rounded) if math.isfinite(value) and abs(value - rounded) <= 1e-8 else None
+
+
+def merge_collinear_feeds(blocks):
+    """Remove redundant subdivision points only on uninterrupted same-feed G1 moves."""
+    merged = []
+    last_endpoint = run_start = last_feed = None
+    position = [None, None, None]
+    for block in blocks:
+        words = dict(block)
+        endpoint = None
+        # A rapid often sets Z and then XY in separate absolute blocks.
+        # Preserve omitted axes only across simple motion in the same frame.
+        if (len(words) == len(block) and words.get("G") in (0, 1, 2, 3)
+                and set(words) <= {"G", "X", "Y", "Z", "I", "J", "K", "R", "F"}):
+            for index, axis in enumerate("XYZ"):
+                if axis in words:
+                    position[index] = round(words[axis] * 1_000_000)
+            if None not in position:
+                endpoint = tuple(position)
+        else:
+            position = [None, None, None]
+        feed_move = (len(block) == 5 and set(words) == {"G", "X", "Y", "Z", "F"}
+                     and words["G"] == 1 and last_endpoint is not None)
+        if feed_move and run_start is not None and last_feed == words["F"]:
+            before = tuple(b - a for a, b in zip(run_start, last_endpoint))
+            after = tuple(c - b for b, c in zip(last_endpoint, endpoint))
+            collinear = all(before[i] * after[j] == before[j] * after[i]
+                            for i, j in ((0, 1), (1, 2), (2, 0)))
+            if collinear and sum(a * b for a, b in zip(before, after)) > 0:
+                merged[-1] = block
+                last_endpoint = endpoint
+                continue
+        merged.append(block)
+        run_start = last_endpoint if feed_move else None
+        last_feed = words.get("F") if feed_move else None
+        last_endpoint = endpoint
+    return tuple(merged)
 
 
 def validate_nc_execution(signature):
@@ -861,7 +902,7 @@ def validate(step_path, fcstd_path, nc_path, work_dir):
     return (
         repost_signature is not None
         and validate_nc_execution(repost_signature)
-        and submitted_signature == repost_signature
+        and merge_collinear_feeds(submitted_signature) == merge_collinear_feeds(repost_signature)
     )
 
 
@@ -882,7 +923,7 @@ def evaluate() -> bool:
     step = TARGET / STEP_NAME
     fcstd = TARGET / FCSTD_NAME
     nc = TARGET / NC_NAME
-    if not regular_file(step, 1_000, 5_000_000) or sha256(step) != EXPECTED_STEP_SHA256:
+    if not regular_file(step, 1_000, 5_000_000) or sha256(step) not in EXPECTED_STEP_HASHES:
         return False
     if not regular_file(fcstd, 1_000, 20_000_000) or not fcstd_preflight(fcstd):
         return False
@@ -900,7 +941,7 @@ def evaluate() -> bool:
                 return False
             if not freeze_file(nc, nc_copy, 300, 2_000_000):
                 return False
-            if sha256(step_copy) != EXPECTED_STEP_SHA256 or not fcstd_preflight(fcstd_copy):
+            if sha256(step_copy) not in EXPECTED_STEP_HASHES or not fcstd_preflight(fcstd_copy):
                 return False
             script = work / "native_check.py"
             script.write_text(CHILD_SOURCE, encoding="utf-8")

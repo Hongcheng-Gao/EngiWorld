@@ -278,6 +278,22 @@ def collect_node_xyz(nodes):
     return out
 
 
+def collect_assembly_xyz(model, part_obj):
+    # The beam axis and section are stated in the global frame. A part may be sketched
+    # on another plane and rotated in the assembly, so measure the assembled instance
+    # nodes (global coordinates) and use the part nodes only when no meshed instance exists.
+    xyz = []
+    try:
+        instances = model.rootAssembly.instances
+        for name in instances.keys():
+            xyz.extend(collect_node_xyz(instances[name].nodes))
+    except Exception:
+        xyz = []
+    if not xyz:
+        xyz = collect_node_xyz(part_obj.nodes)
+    return xyz
+
+
 def bbox_from_xyz(xyz):
     if not xyz:
         return None
@@ -301,6 +317,15 @@ def check_bbox(bbox, geom_spec):
     tol = float(geom_spec.get('tol', GEOM_TOL))
 
     spans = geom_spec.get('bbox_spans', None)
+    if spans and all(a in spans for a in ('x', 'y', 'z')):
+        # The task gives the 14 x 8 section in the Y-Z plane without fixing which side
+        # lies along Y or Z, so accept either orientation of the section.
+        def spans_ok(b):
+            return all(close_enough(b.get(a + '_span'), spans[a], tol=tol, rel=1.0e-3) for a in ('x', 'y', 'z'))
+        swapped = dict(bbox)
+        swapped['y_span'], swapped['z_span'] = bbox['z_span'], bbox['y_span']
+        if not spans_ok(bbox) and spans_ok(swapped):
+            bbox = swapped
     if spans:
         for axis, exp in spans.items():
             key = axis.lower() + '_span'
@@ -898,6 +923,151 @@ def check_step(model, step_spec):
     return True
 
 
+def _bc_fixed_dofs_by_set(model):
+    # Read the fixed degrees of freedom per node set from the keyword block. An Encastre BC is a
+    # TypeBC without u1/u2/u3 attributes, so the keyword text is the one place that shows both
+    # the type and the set it acts on.
+    try:
+        model.keywordBlock.synchVersions(storeNodesAndElements=False)
+        text = chr(10).join([str(x) for x in model.keywordBlock.sieBlocks])
+    except Exception:
+        return None
+    fixed = {}
+    in_boundary = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('**'):
+            continue
+        if line.startswith('*'):
+            in_boundary = line.upper().startswith('*BOUNDARY')
+            continue
+        if not in_boundary:
+            continue
+        parts = [p.strip() for p in line.split(',')]
+        dofs = fixed.setdefault(parts[0].upper(), set())
+        if len(parts) >= 2 and parts[1].upper() == 'ENCASTRE':
+            dofs.update([1, 2, 3, 4, 5, 6])
+        elif len(parts) >= 2:
+            try:
+                lo = int(parts[1])
+                hi = int(parts[2]) if len(parts) > 2 and parts[2] else lo
+                value = float(parts[3]) if len(parts) > 3 and parts[3] else 0.0
+            except ValueError:
+                continue
+            if abs(value) <= 1.0e-12:
+                dofs.update(range(lo, hi + 1))
+    return fixed
+
+
+def check_fixed_end_odb():
+    # In a modal analysis the constrained nodes have zero mode-shape displacement. Require
+    # every node on the global X = 0 face to stay (numerically) still in every solved mode.
+    job_name = PROCESS_SPEC['artifact']['job_name']
+    odb_path = os.path.join(get_desktop(job_name), job_name + '.odb')
+    try:
+        odb = openOdb(path=odb_path, readOnly=True)
+    except Exception as e:
+        return fail('Cannot open ODB for the fixed-end check: ' + str(e))
+    try:
+        face = set()
+        for iname in odb.rootAssembly.instances.keys():
+            for node in odb.rootAssembly.instances[iname].nodes:
+                if abs(float(node.coordinates[0])) <= 0.05:
+                    face.add((ci(iname), node.label))
+        if not face:
+            return fail('No ODB nodes on the X=0 end face')
+        max_all = 0.0
+        max_face = 0.0
+        modes = 0
+        for sname in odb.steps.keys():
+            for frame in odb.steps[sname].frames:
+                if not getattr(frame, 'mode', 0) or 'U' not in frame.fieldOutputs.keys():
+                    continue
+                modes += 1
+                for v in frame.fieldOutputs['U'].values:
+                    mag = max(abs(float(c)) for c in v.data[:3])
+                    max_all = max(max_all, mag)
+                    inst = getattr(v, 'instance', None)
+                    key = (ci(inst.name) if inst is not None else '', v.nodeLabel)
+                    if key in face:
+                        max_face = max(max_face, mag)
+        if modes == 0 or max_all <= 0.0:
+            return fail('No modal displacement results for the fixed-end check')
+        if max_face > 1.0e-6 * max_all + 1.0e-12:
+            return fail('X=0 end face moves in the solved modes (max %g of %g)' % (max_face, max_all))
+        return True
+    finally:
+        try:
+            odb.close()
+        except Exception:
+            pass
+
+
+def check_fixed_end(model, part_obj):
+    # The task fixes the end face at global X = 0: every assembled node on that face must be
+    # constrained in U1, U2 and U3 by some boundary condition.
+    xyz = collect_assembly_xyz(model, part_obj)
+    face = [p for p in xyz if abs(p[0]) <= 0.05]
+    if not face:
+        return fail('No mesh nodes on the X=0 end face')
+    fixed = _bc_fixed_dofs_by_set(model)
+    if fixed is None:
+        return fail('Cannot read boundary conditions for the fixed-end check')
+    covered = {1: [], 2: [], 3: []}
+    repos = []
+    for attr in ('sets', 'allSets', 'allInternalSets'):
+        # Sets made by picking in the GUI get internal names such as _PickedSet4, which
+        # Abaqus lists in allInternalSets only, so look in every set repository.
+        try:
+            repos.append(getattr(model.rootAssembly, attr))
+        except Exception:
+            pass
+
+    def set_nodes(item):
+        # Node sets expose nodes directly. Geometry sets (picked faces) have no nodes of
+        # their own, so take the mesh nodes of their faces, edges and vertices.
+        nodes = []
+        try:
+            nodes.extend(collect_node_xyz(item.nodes))
+        except Exception:
+            pass
+        if nodes:
+            return nodes
+        for attr in ('faces', 'edges', 'vertices'):
+            try:
+                entities = list(getattr(item, attr))
+            except Exception:
+                continue
+            for entity in entities:
+                try:
+                    nodes.extend(collect_node_xyz(entity.getNodes()))
+                except Exception:
+                    pass
+        return nodes
+
+    for name, dofs in fixed.items():
+        for repo in repos:
+            try:
+                keys = list(repo.keys())
+            except Exception:
+                continue
+            for key in keys:
+                if ci(key) == name or name.endswith('.' + ci(key)):
+                    nodes = set_nodes(repo[key])
+                    for d in covered:
+                        if d in dofs:
+                            covered[d].extend(nodes)
+    if not any(covered.values()):
+        # Sets picked on a dependent instance can have no nodes in the CAE (the mesh lives on
+        # the part). Then confirm the fixed end from the solved modes instead.
+        return check_fixed_end_odb()
+    for p in face:
+        for d in covered:
+            if not any(abs(p[0] - q[0]) <= 0.05 and abs(p[1] - q[1]) <= 0.05 and abs(p[2] - q[2]) <= 0.05 for q in covered[d]):
+                return fail('X=0 end face is not fully fixed in U%d' % d)
+    return True
+
+
 def check_cae_process(cae_path):
     try:
         openMdb(pathName=cae_path)
@@ -926,7 +1096,7 @@ def check_cae_process(cae_path):
         return False, model
     ok('Section check passed')
 
-    xyz = collect_node_xyz(part_obj.nodes)
+    xyz = collect_assembly_xyz(model, part_obj)
     bbox = bbox_from_xyz(xyz)
     if not check_bbox(bbox, proc.get('geometry', {})):
         return False, model
@@ -956,6 +1126,10 @@ def check_cae_process(cae_path):
         if not check_keyword_bcs_fallback_b(model, proc):
             return False, model
         ok('Keyword BC fallback passed')
+
+    if not check_fixed_end(model, part_obj):
+        return False, model
+    ok('Fixed-end position check passed')
 
     if not check_loads(model, proc.get('load_signatures', []), min_count=min_load):
         return False, model
@@ -1008,6 +1182,10 @@ def check_keyword_bcs_fallback_b(model, proc):
         text = '\n'.join([str(x) for x in model.keywordBlock.sieBlocks]).upper()
     except Exception:
         return fail('Cannot read keyword block for BC fallback')
+    # The task asks for an Encastre BC. Abaqus stores it as a TypeBC with no u1/u2/u3
+    # components and writes it to the keyword block as '<set>, ENCASTRE'.
+    if ', ENCASTRE' in text:
+        return True
     for pat in [', 1, 1', ', 2, 2', ', 3, 3']:
         if pat not in text:
             return fail('Keyword BC fallback missing pattern: ' + pat)

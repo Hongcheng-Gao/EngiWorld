@@ -903,6 +903,77 @@ def check_step(model, step_spec):
     return True
 
 
+def check_beam_support_dofs(model):
+    # Read solver input so separate BCs on the same RP and keyword-edited BCs
+    # are checked together. Abaqus numbers UR1, UR2 and UR3 as 4, 5 and 6.
+    model.keywordBlock.synchVersions(storeNodesAndElements=False)
+    assembly = model.rootAssembly
+    controls = {}
+    current_step = 'Initial'
+    redefined = set()
+    shorthand = {'ENCASTRE': range(1, 7), 'PINNED': (1, 2, 3),
+                 'XSYMM': (1, 5, 6), 'YSYMM': (2, 4, 6), 'ZSYMM': (3, 4, 5),
+                 'XASYMM': (2, 3, 4), 'YASYMM': (1, 3, 5), 'ZASYMM': (1, 2, 6)}
+    for block in model.keywordBlock.sieBlocks:
+        lines = [line.strip() for line in str(block).splitlines()
+                 if line.strip() and not line.lstrip().startswith('**')]
+        if not lines:
+            continue
+        header = [part.strip().upper() for part in lines[0].split(',')]
+        options = dict(part.split('=', 1) for part in header[1:] if '=' in part)
+        if header[0] == '*STEP':
+            current_step = options.get('NAME', '').strip().strip('"')
+        if header[0] != '*BOUNDARY' or current_step not in ('Initial', 'STEP-LOAD'):
+            continue
+        if options.get('OP', '').strip() == 'NEW' and current_step not in redefined:
+            controls.clear()
+            redefined.add(current_step)
+        for line in lines[1:]:
+            fields = [value.strip().strip('"') for value in line.split(',')]
+            if len(fields) < 2:
+                continue
+            name = fields[0].upper()
+            side = None
+            region_key = name
+            for repo_name in ('allSets', 'sets'):
+                repo = getattr(assembly, repo_name, {})
+                region = get_repo_value_ci(repo, name)
+                points = getattr(region, 'referencePoints', ())
+                if len(points) == 1:
+                    point = points[0]
+                    region_key = ('RP', getattr(point, 'id', name))
+                    try:
+                        xyz = assembly.getCoordinates(entity=point)
+                        for x, endpoint in ((0.0, 'left'), (200.0, 'right')):
+                            if all(abs(float(obs) - exp) < 0.05 for obs, exp in zip(xyz, (x, 5.0, 5.0))):
+                                side = endpoint
+                    except Exception:
+                        pass
+                    break
+            state = controls.setdefault(region_key, {'side': side, 'dofs': {}})
+            if fields[1].upper() in shorthand:
+                dofs, value = shorthand[fields[1].upper()], 0.0
+            else:
+                try:
+                    first = int(fields[1])
+                    last = int(fields[2]) if len(fields) > 2 and fields[2] else first
+                    value = float(fields[3]) if len(fields) > 3 and fields[3] else 0.0
+                except ValueError:
+                    return fail('Unreadable beam support boundary row: ' + line)
+                dofs = range(first, last + 1)
+            for dof in dofs:
+                state['dofs'][dof] = value
+    required = {'left': {1, 2, 3, 5, 6}, 'right': {2, 3, 5, 6}}
+    for endpoint, expected in required.items():
+        # A nameless solver-generated RP set can be identified by its unique
+        # pinned/roller signature when CAE exposes no coordinates for that set.
+        if not any(state['side'] in (None, endpoint) and set(state['dofs']) == expected
+                   and all(abs(value) <= ABS_TOL for value in state['dofs'].values())
+                   for state in controls.values()):
+            return fail('Wrong constrained or free DOFs at the ' + endpoint + ' support')
+    return True
+
+
 def check_cae_process(cae_path):
     try:
         openMdb(pathName=cae_path)
@@ -957,6 +1028,9 @@ def check_cae_process(cae_path):
     if not check_task09_keyword_signatures(model, proc, min_bc=min_bc, min_load=min_load):
         return False, model
     ok('BC/load keyword checks passed')
+
+    if not check_beam_support_dofs(model):
+        return False, model
 
     if not check_couplings(model, proc.get('kinematic_coupling', None)):
         return False, model

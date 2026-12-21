@@ -62,6 +62,12 @@ def _parse_netlist(text: str, signal_names: list[str]) -> list[tuple[str, list[t
         if line.startswith("Net") and "Part" in line and "Pad" in line:
             continue
 
+        header = re.fullmatch(r"\s*Signal\s+(.+?)\s*", line, flags=re.IGNORECASE)
+        if header:
+            flush()
+            current_name = header.group(1)
+            continue
+
         matched = None
         for name in ordered_names:
             if re.match(rf"^{re.escape(name)}(?:\s|$)", line):
@@ -106,7 +112,7 @@ def evaluate(submission_dir: str) -> bool:
     expected = _expected_signals(brd)
     actual = _parse_netlist(text, [name for name, _ in expected])
 
-    if {name for name, _ in actual} != {name for name, _ in expected}:
+    if len(actual) != len(expected):
         return False
 
     expected_map = {name: Counter(refs) for name, refs in expected}

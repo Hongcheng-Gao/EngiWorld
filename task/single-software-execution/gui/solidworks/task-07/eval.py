@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import math
+
 import cadquery as cq
 from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.GeomAbs import GeomAbs_Cylinder, GeomAbs_Plane
@@ -208,11 +210,19 @@ def bolt_holes_match(solids) -> bool:
         if abs(abs(axis.X()) - 1.0) <= 0.01 and close(location.X(), 0.0, POS_TOL):
             x_holes.append((location.Y(), location.Z()))
 
-    expected_z = [(22.0, 0.0), (-22.0, 0.0), (0.0, 22.0), (0.0, -22.0)]
-    expected_x = [(22.0, 90.0), (-22.0, 90.0), (0.0, 112.0), (0.0, 68.0)]
-    return all(any(close(x, ex, POS_TOL) and close(y, ey, POS_TOL) for x, y in z_holes) for ex, ey in expected_z) and all(
-        any(close(y, ey, POS_TOL) and close(z, ez, POS_TOL) for y, z in x_holes) for ey, ez in expected_x
-    )
+    # The task fixes four equally spaced holes on radius 22 but not their angular phase.
+    def four_on_circle(points, cu, cv):
+        unique = []
+        for u, v in points:
+            if not any(close(u, a, POS_TOL) and close(v, b, POS_TOL) for a, b in unique):
+                unique.append((u, v))
+        if len(unique) != 4 or not all(close(math.hypot(u - cu, v - cv), 22.0, POS_TOL) for u, v in unique):
+            return False
+        angles = sorted(math.degrees(math.atan2(v - cv, u - cu)) % 360.0 for u, v in unique)
+        gaps = [(angles[(i + 1) % 4] - angles[i]) % 360.0 for i in range(4)]
+        return all(abs(gap - 90.0) <= 1.0 for gap in gaps)
+
+    return four_on_circle(z_holes, 0.0, 0.0) and four_on_circle(x_holes, 0.0, 90.0)
 
 
 def volume_matches(solids) -> bool:

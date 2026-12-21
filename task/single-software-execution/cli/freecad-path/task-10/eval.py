@@ -890,6 +890,34 @@ def block_codes(block):
     return codes["G"], codes["M"]
 
 
+def merge_collinear_feeds(blocks):
+    """Remove redundant subdivision points only on uninterrupted same-feed G1 moves."""
+    merged = []
+    last_endpoint = run_start = last_feed = None
+    for block in blocks:
+        words = {token[0]: float(token[1:]) for token in block}
+        endpoint = None
+        if all(axis in words for axis in "XYZ") and words.get("G") in (0, 1, 2, 3):
+            # Use integers at the canonical NC precision for exact collinearity.
+            endpoint = tuple(round(words[axis] * 1_000_000_000) for axis in "XYZ")
+        feed_move = (len(block) == 5 and set(words) == {"G", "X", "Y", "Z", "F"}
+                     and words["G"] == 1 and last_endpoint is not None)
+        if feed_move and run_start is not None and last_feed == words["F"]:
+            before = tuple(b - a for a, b in zip(run_start, last_endpoint))
+            after = tuple(c - b for b, c in zip(last_endpoint, endpoint))
+            collinear = all(before[i] * after[j] == before[j] * after[i]
+                            for i, j in ((0, 1), (1, 2), (2, 0)))
+            if collinear and sum(a * b for a, b in zip(before, after)) > 0:
+                merged[-1] = block
+                last_endpoint = endpoint
+                continue
+        merged.append(block)
+        run_start = last_endpoint if feed_move else None
+        last_feed = words.get("F") if feed_move else None
+        last_endpoint = endpoint
+    return tuple(merged)
+
+
 def canonical_blocks(text: str):
     result = []
     position = {axis: None for axis in ("X", "Y", "Z")}
@@ -936,7 +964,7 @@ def canonical_blocks(text: str):
                     value = "0"
             normalized.append(letter + value)
         result.append(tuple(sorted(normalized)))
-    return result
+    return merge_collinear_feeds(result)
 
 
 def validate_nc_safety(text: str) -> bool:

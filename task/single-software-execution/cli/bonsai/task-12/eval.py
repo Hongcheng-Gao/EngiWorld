@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 from pathlib import Path
+from collections import Counter
+import numpy as np
 import re, ifcopenshell, ifcopenshell.util.element
 import ifcopenshell.geom
 DESKTOP=Path("/home/user/Desktop")
@@ -82,6 +84,31 @@ def _geometry_signature(settings, entity):
     return tuple(sorted(triangles))
 
 
+def _planar_surfaces(triangles):
+    """Interior diagonals cancel while plane positions, areas and boundary edges remain."""
+    planes = {}
+    for vertices in triangles:
+        points = np.asarray(vertices)
+        normal = np.cross(points[1] - points[0], points[2] - points[0])
+        twice_area = np.linalg.norm(normal)
+        if twice_area < 1e-12:
+            continue
+        normal /= twice_area
+        if normal[np.argmax(np.abs(normal))] < 0:
+            normal *= -1
+        plane = tuple(np.round(normal, 7)) + (round(float(normal @ points[0]), 5),)
+        if plane not in planes:
+            planes[plane] = [0.0, Counter()]
+        planes[plane][0] += twice_area / 2
+        edges = planes[plane][1]
+        for a, b in zip(vertices, (vertices[1], vertices[2], vertices[0])):
+            edges[tuple(sorted((a, b)))] += 1
+    return {
+        plane: (round(float(area), 6), {edge: count for edge, count in edges.items() if count != 2})
+        for plane, (area, edges) in planes.items()
+    }
+
+
 def _relation_keys(model, class_name):
     relationships = set()
     for relation in _safe_by_type(model, class_name):
@@ -115,8 +142,12 @@ def baseline_preserved(result_model):
                 return False
             target = candidates[0]
             source_geometry = _geometry_signature(settings, source)
-            if source_geometry is not None and source_geometry != _geometry_signature(settings, target):
-                return False
+            if source_geometry is not None:
+                target_geometry = _geometry_signature(settings, target)
+                if target_geometry is None:
+                    return False
+                if source_geometry != target_geometry and _planar_surfaces(source_geometry) != _planar_surfaces(target_geometry):
+                    return False
             if _container_key(source) != _container_key(target):
                 return False
     for class_name in ('IfcRelVoidsElement', 'IfcRelFillsElement', 'IfcRelNests'):

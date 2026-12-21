@@ -182,9 +182,12 @@ def shape_product_map(entities: dict[int, str], solid_ids: set[int]) -> dict[int
             if linked:
                 advanced_to_solids[entity_id] = linked
 
-    shape_to_solids: dict[int, set[int]] = defaultdict(set)
+    # A part may point directly at its advanced B-rep representation. Occurrence
+    # transforms place a child in its parent; they do not transfer solid ownership.
+    shape_to_solids: dict[int, set[int]] = defaultdict(set, advanced_to_solids)
     for body in entities.values():
-        if not has_type(body, "SHAPE_REPRESENTATION_RELATIONSHIP"):
+        if (not has_type(body, "SHAPE_REPRESENTATION_RELATIONSHIP")
+                or has_type(body, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")):
             continue
         linked = refs(body)
         advanced = [value for value in linked if value in advanced_to_solids]
@@ -298,6 +301,12 @@ def descendants(start: int, entities: dict[int, str]) -> set[int]:
 
 
 def check_colors(entities: dict[int, str], solid_ids: set[int]) -> bool:
+    # The supplied six-part AP214 assembly has no authored styles or colours.
+    # An AP242 re-export that keeps the input's default appearances is valid too.
+    has_appearance = any(re.search(r"\b[A-Z_]*(?:STYLED_ITEM|COLOUR_RGB|PRE_DEFINED_COLOUR)\s*\(",
+                                   body, re.IGNORECASE) for body in entities.values())
+    if not has_appearance:
+        return True
     colors = color_entities(entities)
     if len(colors) < 6:
         return False
@@ -349,9 +358,13 @@ def check_report(path: Path, solids) -> bool:
     text = path.read_text(encoding="utf-8", errors="strict")
     if not re.search(r"(?im)^\s*(?:solid|part)[ _-]?count\s*[:=]\s*6\s*$", text):
         return False
-    if not re.search(r"(?im)^\s*units?\s*[:=]\s*(?:millimet(?:er|re)s?|mm)\s*$", text):
+    # Units and schema are checked in the STEP itself. The report must give
+    # the counts and boxes; validate these extra fields only when supplied.
+    units = re.findall(r"(?im)^\s*units?\s*[:=][ \t]*(.*)$", text)
+    if any(not re.fullmatch(r"millimet(?:er|re)s?|mm", value.strip(), re.IGNORECASE) for value in units):
         return False
-    if not re.search(r"(?im)^\s*(?:step[ _-]?)?schema\s*[:=]\s*AP242\s*$", text):
+    schemas = re.findall(r"(?im)^\s*(?:step[ _-]?)?schema\s*[:=][ \t]*(.*)$", text)
+    if any(value.strip().upper() != "AP242" for value in schemas):
         return False
 
     reported = parse_bbox_lines(text, r"part[_ -]?\d+(?:[_ -]?bbox)")

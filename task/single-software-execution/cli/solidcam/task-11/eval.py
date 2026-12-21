@@ -165,14 +165,21 @@ def parse(source: str) -> Program | None:
             x = x_words[-1] if absolute or x is None else x + x_words[-1]
         if z_words:
             z = z_words[-1] if absolute or z is None else z + z_words[-1]
-        if motion in (0, 1, 2, 3, 81, 82, 83):
+        # The Fanuc turning post also uses the non-modal G74 face peck cycle.
+        # Its retract-only setup block has no drilling depth. The cutting block
+        # returns to its initial position when the cycle finishes.
+        if 74 in codes:
+            if z_words and not x_words:
+                moves.append(Move(current_tool, 74, start_x, start_z, x, z, feed, feed_mode))
+            x, z = start_x, start_z
+        elif motion in (0, 1, 2, 3, 81, 82, 83):
             moves.append(Move(current_tool, motion, start_x, start_z, x, z, feed, feed_mode))
 
     return Program(tools, spindles, moves, segment_feeds, spindle_on)
 
 
 def cutting(program: Program, tool: int) -> list[Move]:
-    return [move for move in program.moves if move.tool == tool and move.motion in (1, 2, 3, 81, 82, 83)]
+    return [move for move in program.moves if move.tool == tool and move.motion in (1, 2, 3, 74, 81, 82, 83)]
 
 
 def valid_feed(program: Program, tool: int) -> bool:
@@ -213,8 +220,11 @@ def valid_grooves(moves: list[Move]) -> bool:
 
 
 def valid_center_drill(moves: list[Move]) -> bool:
+    expected, expected_mode = EXPECTED_FEEDS[4]
     for move in moves:
-        if move.motion not in (1, 81, 82, 83) or move.end_x is None or move.end_z is None:
+        if move.motion not in (1, 74, 81, 82, 83) or move.end_x is None or move.end_z is None:
+            continue
+        if move.feed_mode != expected_mode or move.feed is None or abs(move.feed - expected) > expected * 0.005:
             continue
         start_z = move.start_z if move.start_z is not None else 0.0
         if abs(move.end_x) <= 0.25 and move.end_z <= -0.5 and start_z - move.end_z >= 1.0:
@@ -244,7 +254,7 @@ def check(path: Path) -> bool:
         return False
     if not valid_grooves(grooves) or not valid_center_drill(center):
         return False
-    if sum(1 for move in program.moves if move.motion in (1, 2, 3, 81, 82, 83)) < 30:
+    if sum(1 for move in program.moves if move.motion in (1, 2, 3, 74, 81, 82, 83)) < 30:
         return False
     return True
 

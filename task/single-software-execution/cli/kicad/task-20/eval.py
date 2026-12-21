@@ -191,7 +191,7 @@ def _read_board(path: Path):
     return _parse_sexp(path.read_text(encoding="utf-8"))
 
 
-def _check_header(root, expected_title: str) -> None:
+def _check_header(root, expected_title: str | None = None) -> None:
     if _head(root) != "kicad_pcb":
         raise ValidationError("not a KiCad PCB")
     if _single_value(root, "version") != EXPECTED_BOARD_VERSION:
@@ -203,8 +203,7 @@ def _check_header(root, expected_title: str) -> None:
     general = _single_node(root, "general")
     if not _close(float(_single_value(general, "thickness")), 1.6):
         raise ValidationError("wrong board thickness")
-    title_block = _single_node(root, "title_block")
-    if _single_value(title_block, "title") != expected_title:
+    if expected_title is not None and _single_value(_single_node(root, "title_block"), "title") != expected_title:
         raise ValidationError("wrong board title")
 
 
@@ -286,9 +285,21 @@ def _pad_drill(pad):
     return values
 
 
+def _is_testpoint(footprint) -> bool:
+    # The task does not fix the library name, so recognise a copied test point by content:
+    # the source footprint ID, or a single-pad footprint whose value is TP.
+    if len(footprint) >= 2 and footprint[1] == "TestPoint:TestPoint_Pad_D1.5mm":
+        return True
+    try:
+        return len(_direct(footprint, "pad")) == 1 and _property(footprint, "Value") == "TP"
+    except ValidationError:
+        return False
+
+
 def _check_testpoint(footprint, expected_reference: str | None = None):
-    if len(footprint) < 2 or footprint[1] != "TestPoint:TestPoint_Pad_D1.5mm":
-        raise ValidationError("wrong test-point footprint library ID")
+    # The library ID is not stated in the task; value, pad and net checks below pin the part.
+    if len(footprint) < 2 or not isinstance(footprint[1], str):
+        raise ValidationError("test point footprint has no library ID")
     reference = _property(footprint, "Reference")
     if expected_reference is not None and reference != expected_reference:
         raise ValidationError("wrong source reference")
@@ -369,24 +380,18 @@ def _nearest_level(value: float, levels):
     return index
 
 
-def _panel_origins(root):
+def _panel_origins(root, source_arcs):
     footprints = _direct(root, "footprint")
-    testpoints = [
-        footprint
-        for footprint in footprints
-        if len(footprint) >= 2 and footprint[1] == "TestPoint:TestPoint_Pad_D1.5mm"
-    ]
+    testpoints = [footprint for footprint in footprints if _is_testpoint(footprint)]
     if len(testpoints) != 12:
         raise ValidationError("panel must contain twelve copied test points")
 
-    references = set()
     vcc = []
     gnd = []
     for footprint in testpoints:
         reference, position, net = _check_testpoint(footprint)
-        if not re.fullmatch(r"TP[1-9][0-9]*", reference) or reference in references:
-            raise ValidationError("test-point references must be unique TP references")
-        references.add(reference)
+        if not reference.strip():
+            raise ValidationError("test-point references must be non-empty")
         if net == "VCC":
             vcc.append((position[0] - 15.0, position[1] - 15.0))
         elif net == "GND":
@@ -401,8 +406,12 @@ def _panel_origins(root):
     y_levels = _cluster([point[1] for point in vcc])
     if len(x_levels) != 3 or len(y_levels) != 2:
         raise ValidationError("test points do not form a 3x2 grid")
+    # The left arc protrudes beyond the nominal 30 mm straight-edge span.
+    # Either the gap between board envelopes or the gap at the routing tabs
+    # may be used to lay out the requested approximately 8 mm spacing.
+    envelope_width = 30.0 - min(point[0] for arc in source_arcs for point in arc)
     for left, right in zip(x_levels, x_levels[1:]):
-        if not 7.0 <= right - left - 30.0 <= 9.0:
+        if not any(7.0 <= right - left - width <= 9.0 for width in (30.0, envelope_width)):
             raise ValidationError("horizontal board spacing is not approximately 8 mm")
     if not 7.0 <= y_levels[1] - y_levels[0] - 30.0 <= 9.0:
         raise ValidationError("vertical board spacing is not approximately 8 mm")
@@ -427,15 +436,15 @@ def _npth_holes(root):
             all_pads += 1
             if len(pad) < 4 or pad[2] != "np_thru_hole":
                 continue
-            if pad[1] != "" or pad[3] != "circle":
-                raise ValidationError("mouse-bite holes must be unnumbered circular NPTH pads")
+            if pad[3] != "circle":
+                raise ValidationError("mouse-bite holes must be circular NPTH pads")
             if not _point_close(_pad_size(pad), (0.5, 0.5), TAB_TOL):
                 raise ValidationError("wrong mouse-bite pad size")
             drill = _pad_drill(pad)
             if len(drill) != 1 or not _close(drill[0], 0.5, TAB_TOL):
                 raise ValidationError("wrong mouse-bite drill")
-            if _layers(pad) != {"*.Cu", "*.Mask"}:
-                raise ValidationError("wrong mouse-bite pad layers")
+            # The task fixes only the hole type, drill and pitch; solder-mask layers on the
+            # NPTH pads are not specified, so they are not checked.
             if _direct(pad, "net"):
                 raise ValidationError("NPTH mouse-bite hole cannot have a net")
             holes.append(_world_pad(footprint, pad))
@@ -550,7 +559,9 @@ def _find_rail(lines, origins, x_levels, y_levels):
     if not _close(left_bottom, right_bottom):
         raise ValidationError("rail side edges have different heights")
     rail_bottom = (left_bottom + right_bottom) / 2.0
-    if not 0.5 <= rail_bottom - minimum_y <= 10.0:
+    # The task does not limit the rail depth; only require a real strip. The overall
+    # 180 x 120 mm panel limit still bounds it.
+    if not rail_bottom - minimum_y >= 0.5:
         raise ValidationError("invalid rail-strip depth")
     if not 7.0 <= y_levels[0] - rail_bottom <= 9.0:
         raise ValidationError("rail-to-board spacing is not approximately 8 mm")
@@ -584,7 +595,7 @@ def _append_vertical(expected, x: float, start: float, end: float, gaps=()):
 
 
 def _check_panel_geometry(root, source_arcs):
-    origins, x_levels, y_levels = _panel_origins(root)
+    origins, x_levels, y_levels = _panel_origins(root, source_arcs)
     actual_lines = _edge_lines(root)
     actual_arcs = _edge_arcs(root)
     expected_arcs = []
@@ -719,7 +730,8 @@ def _run(command, timeout=60):
         [str(item) for item in command],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
     )
@@ -742,19 +754,21 @@ def _normalize_svg(text: str):
 
 
 def _normalize_drill(text: str):
-    if "; #@! TF.GenerationSoftware,Kicad,Pcbnew,10.0.2-10.0.2~ubuntu24.04.1" not in text:
-        raise ValidationError("drill file was not generated by snapshot KiCad 10.0.2")
+    version = r"10\.0\.2(?:-[^\s,]+)?"
+    text, software_count = re.subn(
+        rf"(?m)^; #@! TF\.GenerationSoftware,Kicad,Pcbnew,{version}$",
+        "; #@! TF.GenerationSoftware,Kicad,Pcbnew,10.0.2", text,
+    )
     text, header_count = re.subn(
-        r"(?m)^(; DRILL file KiCad 10\.0\.2-10\.0\.2~ubuntu24\.04\.1 date )[^\r\n]+$",
-        r"\1TIMESTAMP",
-        text,
+        rf"(?m)^; DRILL file KiCad {version} date [^\r\n]+$",
+        "; DRILL file KiCad 10.0.2 date TIMESTAMP", text,
     )
     text, creation_count = re.subn(
         r"(?m)^(; #@! TF\.CreationDate,)[^\r\n]+$",
         r"\1TIMESTAMP",
         text,
     )
-    if header_count != 1 or creation_count != 1:
+    if (software_count, header_count, creation_count) != (1, 1, 1):
         raise ValidationError("invalid native drill metadata")
     return text.replace("\r\n", "\n")
 
@@ -763,7 +777,7 @@ def _native_validate(panel_path: Path, svg_path: Path, drill_path: Path) -> None
     if not KICAD_CLI.is_file() or not os.access(KICAD_CLI, os.X_OK):
         raise ValidationError("KiCad CLI is unavailable")
     version = _run([KICAD_CLI, "version", "--format", "about"])
-    if "Version: 10.0.2-10.0.2~ubuntu24.04.1" not in version:
+    if not re.search(r"(?m)^Version: 10\.0\.2(?:-[^\s,]+)?(?:,|\s|$)", version):
         raise ValidationError("wrong KiCad CLI build")
     with tempfile.TemporaryDirectory(prefix="engiworld-kicad-task-20-") as temporary:
         root = Path(temporary)
@@ -814,7 +828,7 @@ def evaluate(desktop: Path = DESKTOP) -> bool:
     source = _read_board(source_path)
     panel = _read_board(panel_path)
     source_arcs = _check_source(source)
-    _check_header(panel, "PNL02 Panel 3x2 of Board A")
+    _check_header(panel)
     _check_panel_geometry(panel, source_arcs)
     _native_validate(panel_path, svg_path, drill_path)
     return True

@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 import subprocess
 
@@ -29,7 +30,29 @@ def extract_predictions(mapdl) -> dict:
     mapdl.file(RESULT_FILE.stem, RESULT_FILE.suffix.lstrip("."))
     mapdl.set(1, 1)
 
-    hole_sx = sort_max(mapdl, "S", "X")
+    mapdl.allsel()
+    rim = []
+    for node, xyz in zip(mapdl.mesh.nnum, mapdl.mesh.nodes):
+        dx, dy = xyz[0] - 50.0, xyz[1] - 100.0
+        radius = math.hypot(dx, dy)
+        # Allow the chord error of the specified 1 mm mesh at a 5 mm radius.
+        if radius < 4.9:
+            raise ValueError("A mesh node occupies the specified hole.")
+        if abs(radius - 5.0) <= 0.1:
+            rim.append((math.atan2(dy, dx), int(node)))
+    rim.sort()
+    if not rim:
+        raise ValueError("The circular hole boundary is missing.")
+    angles = [angle for angle, node in rim]
+    gaps = [b - a for a, b in zip(angles, angles[1:] + [angles[0] + 2 * math.pi])]
+    if max(gaps) > math.pi / 2:
+        raise ValueError("The hole boundary does not surround its specified center.")
+    # Only nodes with extrapolated stress contribute; some midside nodes
+    # have geometry coordinates but no nodal stress in the result record.
+    rim_ids = {node for angle, node in rim}
+    stresses = mapdl.prnsol("S", "COMP").to_array()
+    hole_sx = max(float(row[1]) for row in stresses
+                  if int(row[0]) in rim_ids and math.isfinite(float(row[1])))
     return {
         "hole_edge_max_sx_mpa": hole_sx,
         "max_seqv_mpa": sort_max(mapdl, "S", "EQV"),
@@ -111,8 +134,62 @@ def _check_bounds_from_instruction(mapdl, task_name: str) -> bool:
     return True
 
 
+def _material_properties_match(mapdl):
+    # Inspect the materials assigned to the modeled body, excluding support,
+    # contact and other auxiliary elements with their own material IDs.
+    mapdl.allsel()
+    mesh = mapdl.mesh
+    material_ids = {
+        int(material) for kind, material in zip(mesh.etype, mesh.material_type)
+        if int(kind) in {183}
+    }
+    if not material_ids:
+        return False
+    # Numerical tolerance covers input/storage precision in the stated units.
+    requirements = (
+        (("EX",), (210000.0,)),
+        (("PRXY", "NUXY"), (0.3,)),
+    )
+    for material_id in material_ids:
+        for labels, targets in requirements:
+            actual = None
+            for label in labels:
+                try:
+                    value = float(mapdl.get_value(label, material_id, "TEMP", 20))
+                except (RuntimeError, ValueError, TypeError):
+                    continue
+                if value != 0:
+                    actual = value
+                    break
+            # MAPDL also supports an isotropic elastic table instead of MP data.
+            if actual is None and labels[0] in {"EX", "PRXY"}:
+                index = 1 if labels[0] == "EX" else 2
+                try:
+                    actual = float(mapdl.get_value(
+                        "ELASTIC", material_id, "TEMP", 20, "CONST", index, "ISOT"
+                    ))
+                except (RuntimeError, ValueError, TypeError):
+                    return False
+            if actual is None or not any(math.isclose(actual, target, rel_tol=1e-4) for target in targets):
+                return False
+    return True
+
+
+def solution_matches_instruction(pred: dict) -> bool:
+    if not all(math.isfinite(float(value)) for value in pred.values()):
+        return False
+    return pred["hole_edge_max_sx_mpa"] > 10.0
+
+
 def passes_process_checks(mapdl, pred: dict, task_name: str) -> bool:
+    if not solution_matches_instruction(pred):
+        return False
     mapdl.resume(DB_FILE.stem, "db")
+    mapdl.finish()
+    mapdl.prep7()
+    if not _material_properties_match(mapdl):
+        return False
+    mapdl.finish()
     if not _check_bounds_from_instruction(mapdl, task_name):
         return False
 
@@ -148,11 +225,36 @@ def passes_process_checks(mapdl, pred: dict, task_name: str) -> bool:
 
     return True
 
+def result_material_conflicts(path: Path) -> bool:
+    """Prove a saved material contradicts the task when scalar MP records suffice.
+
+    A missing reader, a table-based material, or an older record format leaves
+    the decision to the original MAPDL model and solution checks.
+    """
+    try:
+        from ansys.mapdl.reader import read_binary
+
+        result = read_binary(str(path))
+        values = [row.get("EX") for row in result.materials.values()]
+        if not values or any(not isinstance(v, (float, int)) for v in values):
+            return False
+        targets = (210000.0,)
+        # Ignore unused materials: reject here only if no material definition
+        # in the result can supply the required scalar property.
+        return all(not any(math.isclose(v, target, rel_tol=1e-4) for target in targets)
+                   for v in values)
+    except Exception:
+        return False
+
+
 def evaluate() -> bool:
-    _kill_ansys_related()
     if any(not is_nonempty_file(p) for p in REQUIRED_FILES):
         return False
 
+    if result_material_conflicts(RESULT_FILE):
+        return False
+
+    _kill_ansys_related()
     mapdl = None
     ok = False
     try:

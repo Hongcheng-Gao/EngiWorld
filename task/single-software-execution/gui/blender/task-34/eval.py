@@ -310,7 +310,8 @@ finally:
             return bool(payload.get("pass"))
         except Exception:
             return False
-    return proc.returncode == 0
+    # No result file means the checker never finished; that is a failure.
+    return False
 
 
 

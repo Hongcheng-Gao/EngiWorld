@@ -79,8 +79,11 @@ def _is_pass(result) -> bool:
     if isinstance(result, dict):
         if "pass" in result:
             return bool(result["pass"])
-        if "passed" in result:
-            return bool(result["passed"])
+        passed = result.get("passed")
+        if isinstance(passed, bool):
+            return passed
+        if isinstance(passed, int):
+            return not result.get("error") and passed > 0 and passed == result.get("total")
         score = result.get("score")
         if isinstance(score, (int, float)):
             return float(score) == 1.0

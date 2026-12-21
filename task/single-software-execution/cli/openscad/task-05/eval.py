@@ -15,11 +15,7 @@ SPEC = {'output': 'task-025_output.stl',
  'min_triangles': 200,
  'checks': [{'kind': 'cylinder', 'axis': 'z', 'center': [0.0, 0.0], 'radius': 19.0, 'span': 15.0, 'bins': 24},
             {'kind': 'cylinder', 'axis': 'z', 'center': [0.0, 0.0], 'radius': 3.0, 'span': 15.0, 'bins': 12},
-            {'kind': 'angular_clusters',
-             'count': 24,
-             'radius_range': [18.0, 19.2],
-             'z_range': [0.0, 16.0],
-             'gap': 6.0}]}
+            {'kind': 'radial_ribs', 'count': 24, 'radius': 18.5}]}
 
 
 def _parse_stl(path: Path):
@@ -326,31 +322,45 @@ def _has_steps(mesh: Mesh, check):
     return True
 
 
-def _has_angular_clusters(mesh: Mesh, check):
-    center = check.get("center", [0.0, 0.0])
-    r0, r1 = check["radius_range"]
-    z0, z1 = check["z_range"]
-    angles = []
-    for x, y, z in mesh.vertices:
-        r = math.hypot(x - center[0], y - center[1])
-        if float(r0) <= r <= float(r1) and float(z0) <= z <= float(z1):
-            deg = math.degrees(math.atan2(y - center[1], x - center[0]))
-            if deg < 0:
-                deg += 360
-            angles.append(deg)
-    if not angles:
+def _has_radial_ribs(mesh: Mesh, check):
+    # A circle between the 18 mm body and 19 mm rib tips crosses both sides
+    # of every rib. Measure its intersections with the actual mid-height section.
+    height = mesh.center[2]
+    radius = float(check["radius"])
+    crossings = []
+    for triangle in mesh.triangles:
+        section = []
+        for start, end in zip(triangle, (triangle[1], triangle[2], triangle[0])):
+            if (start[2] > height) == (end[2] > height):
+                continue
+            t = (height - start[2]) / (end[2] - start[2])
+            section.append(tuple(start[i] + t * (end[i] - start[i]) for i in (0, 1)))
+        if len(section) != 2:
+            continue
+        (x, y), (ex, ey) = section
+        dx, dy = ex - x, ey - y
+        a = dx * dx + dy * dy
+        b = x * dx + y * dy
+        discriminant = b * b - a * (x * x + y * y - radius * radius)
+        if a < 1e-16 or discriminant <= 0:
+            continue
+        root = math.sqrt(discriminant)
+        for t in ((-b - root) / a, (-b + root) / a):
+            if -1e-8 <= t <= 1 + 1e-8:
+                crossings.append(math.degrees(math.atan2(y + t * dy, x + t * dx)) % 360)
+    if not crossings:
         return False
-    angles.sort()
-    clusters = 1
-    last = angles[0]
-    gap = float(check.get("gap", 6.0))
-    for angle in angles[1:]:
-        if angle - last > gap:
-            clusters += 1
-        last = angle
-    if angles[0] + 360 - angles[-1] <= gap and clusters > 1:
-        clusters -= 1
-    return clusters >= int(check["count"])
+    boundaries = []
+    for angle in sorted(crossings):
+        if not boundaries or angle - boundaries[-1] > 1e-4:
+            boundaries.append(angle)
+    if len(boundaries) > 1 and boundaries[0] + 360 - boundaries[-1] <= 1e-4:
+        boundaries.pop()
+    count = int(check["count"])
+    return len(boundaries) == 2 * count and all(
+        abs((boundaries[(i + 2) % len(boundaries)] - angle) % 360 - 360 / count) <= 0.5
+        for i, angle in enumerate(boundaries)
+    )
 
 
 def _parse_dxf(path: Path):
@@ -439,8 +449,8 @@ def _run_mesh_check(mesh: Mesh, check):
         return _has_raised(mesh, check)
     if kind == "steps":
         return _has_steps(mesh, check)
-    if kind == "angular_clusters":
-        return _has_angular_clusters(mesh, check)
+    if kind == "radial_ribs":
+        return _has_radial_ribs(mesh, check)
     return False
 
 
